@@ -49,6 +49,14 @@ const TEMPLATES = {
     label: "Spare parts request", audience: "Logistics", vars: ["companyName", "regNo", "jobNo", "link"], required: ["link"],
     text: "Spare parts request for {regNo} ({jobNo}): {link}",
   },
+  workFinished: {
+    label: "Work finished (Bay Station)", audience: "Customer", vars: ["companyName", "regNo", "jobNo"], required: ["regNo"],
+    text: "{companyName}: The repair work on your vehicle {regNo} ({jobNo}) is finished. Our team is doing the final checks and we will contact you soon. Thank you.",
+  },
+  workFinishedWash: {
+    label: "Wash finished (Bay Station)", audience: "Customer", vars: ["companyName", "regNo", "jobNo"], required: ["regNo"],
+    text: "{companyName}: The wash of your vehicle {regNo} ({jobNo}) is finished. Our team is doing the final checks and we will contact you soon. Thank you.",
+  },
   spareReminder: {
     label: "Spare parts reminder", audience: "Logistics", vars: ["companyName", "regNo", "jobNo", "link"], required: ["link"],
     text: "Reminder: spare parts for {regNo} ({jobNo}) are needed for the repair. {link}",

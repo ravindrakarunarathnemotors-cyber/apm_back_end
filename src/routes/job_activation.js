@@ -32,18 +32,23 @@ const toInt = (v) => {
   const n = Number(String(v ?? "").trim());
   return Number.isInteger(n) ? n : NaN;
 };
- 
+
 async function loadJob(db, jobId) {
   const r = await db.query(
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
             j.department_id AS "departmentId", d.name AS "departmentName",
             COALESCE(d.has_job_activation, false) AS "hasStage", d.job_activation_stage_no AS "thisStageNo",
+            COALESCE(d.has_customer_approval, false) AS "hasApproval", d.customer_approval_stage_no AS "approvalStageNo",
             c.customer_name AS "customerName"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   return r.rows[0] || null;
 }
-const reached = (job) => job.status === "IN_PROGRESS" && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
- 
+// The consultant activates the job right after Customer Approval (while the job is at Internal Inspection - 1, which is done on the bay laptop afterwards).
+// Internal Inspection - 1 (bay laptop) is OFF for now: Job Activation also passes that stage. Set BAY_REQUIRE_INSPECTION=true to use it again.
+const REQUIRE_INSPECTION = String(process.env.BAY_REQUIRE_INSPECTION || "").toLowerCase() === "true";
+const reached = (job) => job.status === "IN_PROGRESS" && job.hasStage && job.thisStageNo
+  && (job.stageNo >= job.thisStageNo || (job.hasApproval && job.approvalStageNo && job.stageNo > job.approvalStageNo));
+
 async function summary(db, jobId) {
   const [a, parts, insp] = await Promise.all([
     db.query(`SELECT est_hours::float AS "estHours", est_days::float AS "estDays", decision, agreed_scope AS "agreedScope", parts_by AS "partsBy",
@@ -54,7 +59,7 @@ async function summary(db, jobId) {
   ]);
   return { approval: a.rows[0] || null, partsCount: parts.rows[0].n, inspectionNotes: insp.rows[0]?.notes || "" };
 }
- 
+
 // GET /jobs/:id/job-activation
 router.get("/jobs/:id/job-activation", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
@@ -70,7 +75,7 @@ router.get("/jobs/:id/job-activation", authenticateToken, async (req, res) => {
     return res.json({ job, header, ...(await summary(pool, jobId)), reached: reached(job), canRecord: reached(job) && !header.activatedAt });
   } catch (e) { console.error("load job activation:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
- 
+
 // POST /jobs/:id/job-activation  { aware: true }  -> the job officially starts and moves to the next stage
 router.post("/jobs/:id/job-activation", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
@@ -88,9 +93,10 @@ router.post("/jobs/:id/job-activation", authenticateToken, async (req, res) => {
     if (h.rows[0].activated_at) { await client.query("ROLLBACK"); return res.status(409).json({ message: "This job is already activated" }); }
     await client.query("UPDATE job_activation SET aware = true, activated_at = CURRENT_TIMESTAMP, activated_by = $2 WHERE job_id = $1", [jobId, uid]);
     let stageNo = job.stageNo;
-    if (job.stageNo === job.thisStageNo) {
+    if (job.stageNo === job.thisStageNo || (!REQUIRE_INSPECTION && job.stageNo < job.thisStageNo)) {
       const next = job.thisStageNo + 1;
-      await client.query(`UPDATE job_stage SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, job.thisStageNo, uid]);
+      // completes the stages from where the job is now (e.g. the skipped Internal Inspection - 1) up to Job Activation
+      await client.query(`UPDATE job_stage SET status = 'COMPLETED', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), completed_at = CURRENT_TIMESTAMP, completed_by = $4 WHERE job_id = $1 AND stage_no BETWEEN $2 AND $3`, [jobId, job.stageNo, job.thisStageNo, uid]);
       await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next]);
       await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next, jobId]);
       stageNo = next;
@@ -103,6 +109,5 @@ router.post("/jobs/:id/job-activation", authenticateToken, async (req, res) => {
     return res.status(500).json({ message: "Server error" });
   } finally { client.release(); }
 });
- 
+
 module.exports = router;
- 

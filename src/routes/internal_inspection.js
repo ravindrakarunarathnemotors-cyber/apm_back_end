@@ -52,6 +52,7 @@ async function loadJob(db, jobId) {
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
             j.department_id AS "departmentId", d.name AS "departmentName",
             COALESCE(d.has_internal_inspection, false) AS "hasStage", d.internal_inspection_stage_no AS "stageNoOfThis",
+            COALESCE(d.has_job_activation, false) AS "hasActivation", d.job_activation_stage_no AS "activationStageNo",
             c.customer_name AS "customerName", c.contact_number AS "contactNumber"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   return r.rows[0] || null;
@@ -65,8 +66,19 @@ async function state(db, job) {
     db.query(`SELECT id, section, label, checked FROM job_internal_inspection_extra WHERE job_id = $1 ORDER BY id`, [job.id]),
     db.query(`SELECT COALESCE(notes, '') AS notes, logistics_reminder_at AS "logisticsReminderAt", customer_reminder_at AS "customerReminderAt", completed_at AS "completedAt" FROM job_internal_inspection WHERE job_id = $1`, [job.id]),
     db.query(`SELECT parts_by AS "partsBy", agreed_scope AS "agreedScope", decision, est_hours::float AS "estHours", est_days::float AS "estDays", COALESCE(extra_note, '') AS "extraNote" FROM job_customer_approval WHERE job_id = $1`, [job.id]).catch(() => ({ rows: [] })),
-    db.query(`SELECT name, brand, qty FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [job.id]).catch(() => ({ rows: [] })),
+    db.query(`SELECT id, name, brand, quality, qty FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [job.id]).catch(() => ({ rows: [] })),
   ]);
+  // what the checklist items are about, shown beside each item (no prices)
+  const [card, repairs, diag, cust, note] = await Promise.all([
+    db.query(`SELECT j.customer_matter AS matter, trim(concat(u.first_name, ' ', u.last_name)) AS consultant,
+                     v.vehicle_type AS "vehicleType", v.year_of_manufacture AS year, v.colour, v.mileage_km AS mileage, v.chassis_no AS "chassisNo", v.engine_no AS "engineNo"
+                FROM job j LEFT JOIN admin_user u ON u.id = j.consultant_id LEFT JOIN customer_vehicle v ON v.id = j.vehicle_id WHERE j.id = $1`, [job.id]).catch(() => ({ rows: [] })),
+    db.query(`SELECT description, repair_type AS "repairType", COALESCE(qty, 1)::int AS qty FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id`, [job.id]).catch(() => ({ rows: [] })),
+    db.query(`SELECT kind, description FROM job_inspection_item WHERE job_id = $1 ORDER BY sort_order, id`, [job.id]).catch(() => ({ rows: [] })),
+    db.query(`SELECT COALESCE(client_parts, '[]'::jsonb) AS ids FROM job_customer_approval WHERE job_id = $1`, [job.id]).catch(() => ({ rows: [] })),
+    db.query(`SELECT COALESCE(job_card_note, '') AS n FROM job_team_inspection WHERE job_id = $1`, [job.id]).catch(() => ({ rows: [] })),
+  ]);
+  const clientIds = new Set((cust.rows[0]?.ids || []).map(Number));
   const done = new Set(checks.rows.map((c) => c.itemId));
   return {
     sections: SECTIONS.map(([key, title]) => ({
@@ -76,7 +88,16 @@ async function state(db, job) {
     })),
     header: head.rows[0] || { notes: "", logisticsReminderAt: null, customerReminderAt: null, completedAt: null },
     approval: approval.rows[0] || null,
-    parts: parts.rows,
+    parts: parts.rows.map((p) => ({ ...p, byCustomer: clientIds.has(Number(p.id)) })),
+    details: {
+      card: { ...(card.rows[0] || {}), jobCardNote: note.rows[0]?.n || "" },
+      repairs: repairs.rows,
+      diagnosis: {
+        faults: diag.rows.filter((r) => r.kind === "FAULT").map((r) => r.description),
+        identified: diag.rows.filter((r) => r.kind === "IDENTIFIED_FAULT").map((r) => r.description),
+        rootCauses: diag.rows.filter((r) => r.kind === "ROOT_CAUSE").map((r) => r.description),
+      },
+    },
   };
 }
  
@@ -188,6 +209,16 @@ router.post("/jobs/:id/internal-inspection/complete", authenticateToken, async (
       await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next]);
       await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next, jobId]);
       stageNo = next;
+      // the consultant may already have activated the job (Job Activation comes right after Customer Approval): then skip that stage too
+      if (job.hasActivation && Number(job.activationStageNo) === next) {
+        const act = await client.query("SELECT 1 FROM job_activation WHERE job_id = $1 AND activated_at IS NOT NULL", [jobId]);
+        if (act.rowCount > 0) {
+          await client.query(`UPDATE job_stage SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, next, uid]);
+          await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next + 1]);
+          await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next + 1, jobId]);
+          stageNo = next + 1;
+        }
+      }
     }
     await client.query("COMMIT");
     return res.json({ message: "Internal inspection completed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
@@ -199,4 +230,3 @@ router.post("/jobs/:id/internal-inspection/complete", authenticateToken, async (
 });
  
 module.exports = router;
- 

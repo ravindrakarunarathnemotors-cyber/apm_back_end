@@ -41,6 +41,7 @@ const team_check= require("./routes/team_check");
 const drying_check= require("./routes/drying_check");
 const internal_check= require("./routes/internal_check");
 const wash_delivery= require("./routes/wash_delivery");
+const bay_station= require("./routes/bay_station");
 
 
 require('dotenv').config();
@@ -149,6 +150,7 @@ app.use("/team_check", team_check);
 app.use("/drying_check", drying_check); 
 app.use("/internal_check", internal_check); 
 app.use("/wash_delivery", wash_delivery); 
+app.use("/bay_station", bay_station); 
 
 
 

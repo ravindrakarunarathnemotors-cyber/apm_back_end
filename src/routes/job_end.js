@@ -24,7 +24,6 @@ const router = express.Router();
 
 
 
-
 const currentUserId = (req) => {
   const n = Number(req.user?.user_id ?? req.user?.id);
   return Number.isInteger(n) ? n : null;
@@ -33,7 +32,7 @@ const toInt = (v) => {
   const n = Number(String(v ?? "").trim());
   return Number.isInteger(n) ? n : NaN;
 };
- 
+
 async function loadJob(db, jobId) {
   const r = await db.query(
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
@@ -44,7 +43,7 @@ async function loadJob(db, jobId) {
   return r.rows[0] || null;
 }
 const reached = (job) => job.status === "IN_PROGRESS" && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
- 
+
 async function header(db, jobId) {
   const h = await db.query(
     `SELECT e.ended_at AS "endedAt", trim(concat(u1.first_name, ' ', u1.last_name)) AS "endedByName",
@@ -52,7 +51,7 @@ async function header(db, jobId) {
      FROM job_end e LEFT JOIN admin_user u1 ON u1.id = e.ended_by LEFT JOIN admin_user u2 ON u2.id = e.copied_by WHERE e.job_id = $1`, [jobId]);
   return h.rows[0] || { endedAt: null, endedByName: null, copiedAt: null, copiedByName: null };
 }
- 
+
 // GET /jobs/:id/job-end
 router.get("/jobs/:id/job-end", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
@@ -65,7 +64,7 @@ router.get("/jobs/:id/job-end", authenticateToken, async (req, res) => {
     return res.json({ job, header: header_, reached: reached(job), canRecord: reached(job) && !header_.copiedAt });
   } catch (e) { console.error("load job end:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
- 
+
 // POST /jobs/:id/job-end/end   -> Job Completed
 router.post("/jobs/:id/job-end/end", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
@@ -79,7 +78,7 @@ router.post("/jobs/:id/job-end/end", authenticateToken, async (req, res) => {
     return res.json({ message: "Job Completed", header: await header(pool, jobId) });
   } catch (e) { console.error("job end:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
- 
+
 // POST /jobs/:id/job-end/confirm   -> the job card is copied to the Account Department (Confirmed); the stage completes
 router.post("/jobs/:id/job-end/confirm", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
@@ -104,6 +103,19 @@ router.post("/jobs/:id/job-end/confirm", authenticateToken, async (req, res) => 
         await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next]);
         await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next, jobId]);
         stageNo = next;
+        // A job that was transferred to another department has no Handover Readiness stage: skip it.
+        const hv = await client.query(
+          `SELECT d.handover_check_stage_no AS n FROM department d WHERE d.id = $1 AND COALESCE(d.has_handover_check, false)`, [job.departmentId]);
+        const moved = await client.query("SELECT 1 FROM job WHERE source_job_id = $1 LIMIT 1", [jobId]);
+        if (hv.rows[0]?.n === next && moved.rowCount > 0) {
+          await client.query(`UPDATE job_stage SET status = 'COMPLETED', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, next, uid]);
+          const nx = await client.query("SELECT 1 FROM job_stage_master WHERE stage_no = $1", [next + 1]);
+          if (nx.rowCount > 0) {
+            await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next + 1]);
+            await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next + 1, jobId]);
+            stageNo = next + 1;
+          }
+        }
       }
     }
     await client.query("COMMIT");
@@ -114,6 +126,5 @@ router.post("/jobs/:id/job-end/confirm", authenticateToken, async (req, res) => 
     return res.status(500).json({ message: "Server error" });
   } finally { client.release(); }
 });
- 
+
 module.exports = router;
- 

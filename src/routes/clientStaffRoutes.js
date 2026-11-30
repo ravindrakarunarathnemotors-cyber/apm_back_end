@@ -24,6 +24,20 @@ dayjs.extend(timezone);
 
 const router = express.Router();
 
+// a user can be tied to one bay (Bay Station laptop): admin_user.bay_id. The column is created by itself.
+let bayColReady = null;
+const ensureBayCol = () => (bayColReady ||= pool.query("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS bay_id INTEGER").catch((e) => { bayColReady = null; throw e; }));
+ensureBayCol().catch((e) => console.error("admin_user.bay_id:", e.message));
+// undefined = not sent; "" / null = no bay; a number = that bay (must exist). Returns { skip } | { bayId } | { error }
+async function readBay(v) {
+  if (v === undefined) return { skip: true };
+  if (v === null || String(v).trim() === "") return { bayId: null };
+  const n = uToInt(v);
+  if (!Number.isInteger(n) || n <= 0) return { error: "Invalid bay" };
+  const ok = await pool.query("SELECT 1 FROM department_bay WHERE id = $1", [n]).then((r) => r.rowCount > 0).catch(() => false);
+  return ok ? { bayId: n } : { error: "Selected bay not found" };
+}
+
 
 const ADMIN_ROLE_ID = 1;
 const PASSWORD_MIN = 8;
@@ -102,17 +116,21 @@ router.post("/adduser", authenticateToken, act(async (req, res, actor) => {
  
   const mobileNew = formatPhoneNumber(String(b.phone).trim());
   if (mobileNew.error) return res.status(400).json({ message: mobileNew.error });
+
+  await ensureBayCol();
+  const bay = await readBay(b.bayId);
+  if (bay.error) return res.status(400).json({ message: bay.error });
  
   if ((await pool.query("SELECT 1 FROM admin_user WHERE lower(username) = lower($1)", [username])).rowCount) return res.status(409).json({ message: "Username already exists" });
   if ((await pool.query("SELECT 1 FROM admin_user WHERE nic = $1", [nicClean])).rowCount) return res.status(409).json({ message: "NIC already exists" });
  
   const hashedPassword = await bcrypt.hash(password, 10);
   const result = await pool.query(
-    `INSERT INTO admin_user (first_name, last_name, username, email, mobile, password, role_id, status, nic, branch_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'Active', $8, $9)
-     RETURNING id, first_name, last_name, username, email, mobile, role_id, status, nic, branch_id`,
-    [firstName, lastName, username, email, mobileNew.formatted, hashedPassword, roleId, nicClean, branchId]);
-  await audit("User Management", `Added user ${username} (role ${roleId}, branch ${branchId})`, actor.id);
+    `INSERT INTO admin_user (first_name, last_name, username, email, mobile, password, role_id, status, nic, branch_id, bay_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'Active', $8, $9, $10)
+     RETURNING id, first_name, last_name, username, email, mobile, role_id, status, nic, branch_id, bay_id`,
+    [firstName, lastName, username, email, mobileNew.formatted, hashedPassword, roleId, nicClean, branchId, bay.bayId ?? null]);
+  await audit("User Management", `Added user ${username} (role ${roleId}, branch ${branchId}${bay.bayId ? `, bay ${bay.bayId}` : ""})`, actor.id);
   res.status(201).json({ message: "User added successfully", user: result.rows[0] });
 }));
  
@@ -180,10 +198,16 @@ router.post("/edit-user", authenticateToken, act(async (req, res, actor) => {
     nicValue = nicClean;
   }
  
+  // bay: only when the form sends it (selectedBay: "" = no bay, a number = that bay)
+  await ensureBayCol();
+  const bay = await readBay(b.selectedBay);
+  if (bay.error) return res.status(400).json({ message: bay.error });
+
   const result = await pool.query(
-    `UPDATE admin_user SET first_name = $1, last_name = $2, email = $3, mobile = $4, role_id = $5, branch_id = $6, nic = $7, updated_at = CURRENT_TIMESTAMP
-     WHERE id = $8 RETURNING id, first_name, last_name, username, email, mobile, role_id, status, nic, branch_id`,
-    [firstName, lastName, email, mobileNew.formatted, roleId, branchId, nicValue, targetId]);
+    `UPDATE admin_user SET first_name = $1, last_name = $2, email = $3, mobile = $4, role_id = $5, branch_id = $6, nic = $7,
+            bay_id = CASE WHEN $9::boolean THEN $10::int ELSE bay_id END, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $8 RETURNING id, first_name, last_name, username, email, mobile, role_id, status, nic, branch_id, bay_id`,
+    [firstName, lastName, email, mobileNew.formatted, roleId, branchId, nicValue, targetId, !bay.skip, bay.bayId ?? null]);
   await audit("User Management", `Edited user ${t.username}${roleId !== Number(t.role_id) ? ` (role ${t.role_id} -> ${roleId})` : ""}`, actor.id);
   return res.status(200).json({ message: "User details updated successfully", user: result.rows[0] });
 }));
@@ -673,7 +697,7 @@ router.post("/customers", authenticateToken, async (req, res) => {
           clean(v.vehicleType),
         ]
       );
-      vehicles.push({ id: r.rows[0].id, regNo: r.rows[0].reg_no });
+      vehicles.push({ id: r.rows[0].id, regNo: r.rows[0].reg_no, isAppointment: v.isAppointment === true && Boolean(clean(v.appointmentDate)) });   // true: Stage 3 creates an APPOINTMENT (no job yet)
     }
  
     await client.query("COMMIT");
@@ -725,6 +749,173 @@ router.post("/customers", authenticateToken, async (req, res) => {
    Matches name / NIC / mobile / alt mobile / vehicle number (spaces and dashes ignored).
    Returns the same shape the frontend CustomerSearch expects.
 -------------------------------------------------------------------------- */
+/* ------------------ CRM: edit a registered customer / his vehicles ------------------
+   GET /api/customers/:id/edit                  -> { customer, vehicles, lookups: { sources, categories, departments } }  (everything the registration form collects)
+   PUT /api/customers/:id                       -> the customer: name, contact numbers, email, NIC, company, profession, birthday, group, source (+ friend's referral code), category (+ HR remarks)
+   PUT /api/customers/:id/vehicles/:vehicleId   -> one vehicle: registration no, type, year, mileage, colour, chassis, engine, tyre size, matter (the appointment details are not edited here)
+   Category rule (same as the registration form): an APPROVED category cannot be changed; a new / changed category goes to HR D. as PENDING.
+   Points and the customer's own referral code are not changed here. Old jobs keep the registration number they were created with. */
+router.get("/customers/:id/edit", authenticateToken, async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid customer" });
+  try {
+    const c = await pool.query(
+      `SELECT c.id, c.erp_customer_id AS "customerId", c.customer_name AS "customerName", COALESCE(c.nic_passport_no, '') AS nic, COALESCE(c.company_name, '') AS "companyName",
+              c.contact_number AS "contactNumber", COALESCE(c.alt_contact_number, '') AS "altContactNumber", COALESCE(c.email, '') AS email,
+              COALESCE(c.profession, '') AS profession, COALESCE(c.birth_date::text, '') AS "birthDate", COALESCE(c.customer_group_id::text, '') AS "groupId",
+              COALESCE(c.source_id::text, '') AS "sourceId", COALESCE(rb.referral_code, '') AS "referredByCode",
+              COALESCE(c.customer_category_id::text, '') AS "categoryId", c.category_hr_approval_status AS "categoryApprovalStatus", COALESCE(c.category_hr_remarks, '') AS "hrRemarks",
+              COALESCE(c.referral_code, '') AS "ownReferralCode", c.loyalty_points::float AS "loyaltyPoints"
+         FROM customer c LEFT JOIN customer rb ON rb.id = c.referred_by_customer_id WHERE c.id = $1`, [id]);
+    if (c.rowCount === 0) return res.status(404).json({ message: "Customer not found" });
+    const v = await pool.query(
+      `SELECT id, reg_no AS "regNo", COALESCE(vehicle_type, '') AS "vehicleType", COALESCE(year_of_manufacture::text, '') AS year, COALESCE(mileage_km::text, '') AS mileage,
+              COALESCE(colour, '') AS color, COALESCE(chassis_no, '') AS "chassisNo", COALESCE(engine_no, '') AS "engineNo", COALESCE(tyre_size, '') AS "tyreSize",
+              COALESCE(customer_matter, '') AS matter
+         FROM customer_vehicle WHERE customer_id = $1 ORDER BY id`, [id]);
+    const [sources, categories, departments] = await Promise.all([
+      pool.query(`SELECT id, name, requires_referral AS "requiresReferral" FROM customer_source WHERE is_active ORDER BY sort_order, id`).catch(() => ({ rows: [] })),
+      pool.query(`SELECT id, name FROM customer_category ORDER BY id`).catch(() => ({ rows: [] })),
+      pool.query(`SELECT id, name FROM department WHERE is_active AND show_in_job_stage ORDER BY sort_order, id`).catch(() => ({ rows: [] })),
+    ]);
+    const cu = c.rows[0];
+    cu.categoryLocked = Boolean(cu.categoryId) && cu.categoryApprovalStatus === APPROVAL.APPROVED;
+    return res.json({ customer: cu, vehicles: v.rows, lookups: { sources: sources.rows, categories: categories.rows, departments: departments.rows } });
+  } catch (error) {
+    console.error("Error loading the customer for edit:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+router.put("/customers/:id", authenticateToken, async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid customer" });
+  const b = req.body || {};
+  const problem = validateCustomer({ ...b, vehicles: [{ regNo: "-" }] });   // the same rules as the registration form (the vehicles are edited separately)
+  if (problem) return res.status(400).json({ message: problem });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const cur = (await client.query("SELECT customer_category_id, category_hr_approval_status, referred_by_customer_id, source_id FROM customer WHERE id = $1 FOR UPDATE", [id])).rows[0];
+    if (!cur) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Customer not found" }); }
+
+    let groupId = null;
+    if (clean(b.groupId)) {
+      const g = await client.query("SELECT id FROM customer_group WHERE id = $1", [toInt(b.groupId)]);
+      if (g.rowCount === 0) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Unknown customer group" }); }
+      groupId = g.rows[0].id;
+    }
+    // how the customer found us (+ the friend's referral code when that source asks for it)
+    let sourceId = null, referredById = null;
+    if (clean(b.sourceId)) {
+      const src = await client.query("SELECT id, requires_referral FROM customer_source WHERE id = $1", [toInt(b.sourceId)]);
+      if (src.rowCount === 0) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Unknown source" }); }
+      sourceId = src.rows[0].id;
+      const code = src.rows[0].requires_referral ? normCode(b.referredByCode) : "";
+      if (code) {
+        const friend = await client.query("SELECT id FROM customer WHERE referral_code = $1", [code]);
+        if (friend.rowCount === 0) { await client.query("ROLLBACK"); return res.status(400).json({ message: "This referral code was not found" }); }
+        if (friend.rows[0].id === id) { await client.query("ROLLBACK"); return res.status(400).json({ message: "A customer cannot use his own referral code" }); }
+        referredById = friend.rows[0].id;
+      }
+    }
+    // category: an APPROVED one is locked; a new / changed one waits for HR D. approval
+    const locked = cur.customer_category_id !== null && cur.category_hr_approval_status === APPROVAL.APPROVED;
+    let catId = cur.customer_category_id, status = cur.category_hr_approval_status, remarks = null, setRemarks = false;
+    if (!locked) {
+      const want = clean(b.categoryId) ? toInt(b.categoryId) : null;
+      if (want !== null) {
+        const cat = await client.query("SELECT id FROM customer_category WHERE id = $1", [want]);
+        if (cat.rowCount === 0) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Unknown customer category" }); }
+      }
+      if (want !== cat0(cur.customer_category_id)) { catId = want; status = want ? APPROVAL.PENDING : null; }
+      remarks = clean(b.hrRemarks); setRemarks = true;
+    }
+    await client.query(
+      `UPDATE customer SET customer_name = $2, nic_passport_no = $3, company_name = $4, contact_number = $5, alt_contact_number = $6,
+              email = $7, profession = $8, birth_date = $9, customer_group_id = $10, source_id = $11, referred_by_customer_id = $12,
+              customer_category_id = $13, category_hr_approval_status = $14, category_hr_remarks = CASE WHEN $15::boolean THEN $16 ELSE category_hr_remarks END,
+              updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1`,
+      [id, clean(b.customerName), clean(b.nic), clean(b.companyName), String(b.contactNumber).trim(), clean(b.altContactNumber), clean(b.email), clean(b.profession), clean(b.birthDate),
+       groupId, sourceId, referredById, catId, status, setRemarks, remarks]);
+    await client.query("COMMIT");
+    return res.json({ message: "Customer updated" });
+  } catch (error) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
+    console.error("Error updating the customer:", error);
+    if (error.code === "23505") return res.status(409).json({ message: "A customer with this NIC / Passport number already exists" });
+    if (error.code === "23514") return res.status(400).json({ message: "A value is not allowed by a database rule (check constraint)" });
+    return res.status(500).json({ message: "Server error" });
+  } finally { client.release(); }
+});
+const cat0 = (v) => (v === null || v === undefined ? null : Number(v));
+
+router.put("/customers/:id/vehicles/:vehicleId", authenticateToken, async (req, res) => {
+  const id = toInt(req.params.id), vid = toInt(req.params.vehicleId);
+  if (!Number.isInteger(id) || !Number.isInteger(vid)) return res.status(400).json({ message: "Invalid vehicle" });
+  const b = req.body || {};
+  const reg = clean(b.regNo)?.toUpperCase();
+  if (!reg) return res.status(400).json({ message: "Registration number is required" });
+  const year = toInt(b.year), mileage = toInt(b.mileage);
+  if (Number.isNaN(year) || (year !== null && (year < 1950 || year > new Date().getFullYear() + 1))) return res.status(400).json({ message: "Invalid year of manufacture" });
+  if (Number.isNaN(mileage) || (mileage !== null && mileage < 0)) return res.status(400).json({ message: "Invalid mileage" });
+  try {
+    const r = await pool.query(
+      `UPDATE customer_vehicle SET reg_no = $3, vehicle_type = $4, year_of_manufacture = $5, mileage_km = $6, colour = $7,
+              chassis_no = $8, engine_no = $9, tyre_size = $10, customer_matter = $11, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1 AND customer_id = $2 RETURNING id`,
+      [vid, id, reg, clean(b.vehicleType), year, mileage, clean(b.color), clean(b.chassisNo), clean(b.engineNo), clean(b.tyreSize), clean(b.matter)]);
+    if (r.rowCount === 0) return res.status(404).json({ message: "Vehicle not found" });
+    return res.json({ message: "Vehicle updated" });
+  } catch (error) {
+    console.error("Error updating the vehicle:", error);
+    if (error.code === "23505") return res.status(409).json({ message: "This customer already has a vehicle with this registration number" });
+    if (error.code === "23514") return res.status(400).json({ message: "A value is not allowed by a database rule (check constraint)" });
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+/* ------------------ GET /api/customers/page  (CRM: the registered customers) ------------------
+   ?page=1&pageSize=10|25&search=text (name / customer id / phone / NIC / company / email / vehicle number)&group=<customer_group id>
+   -> { rows: [{ id, customerId, customerName, nic, companyName, contactNumber, altContactNumber, email, categoryName, groupName,
+                 loyaltyPoints, vehicles: [regNo], jobCount, lastJobAt }], total, page, pageSize, groups: [{ id, name }] }
+   Newest customers first. Read only. */
+router.get("/customers/page", authenticateToken, async (req, res) => {
+  const pageSize = [10, 25].includes(toInt(req.query.pageSize)) ? toInt(req.query.pageSize) : 10;
+  const search = (clean(req.query.search) || "").toLowerCase().replace(/[\s-]/g, "").replace(/[\\%_]/g, "\\$&");
+  const group = toInt(req.query.group);
+  const where = `
+       WHERE ($1::text = '' OR replace(replace(lower(concat_ws(' ', c.customer_name, c.erp_customer_id, c.contact_number, c.alt_contact_number, c.nic_passport_no, c.company_name, c.email)), ' ', ''), '-', '') LIKE '%' || $1 || '%'
+              OR EXISTS (SELECT 1 FROM customer_vehicle v WHERE v.customer_id = c.id AND replace(replace(lower(v.reg_no), ' ', ''), '-', '') LIKE '%' || $1 || '%'))
+         AND ($2::int IS NULL OR c.customer_group_id = $2::int)`;
+  try {
+    const params = [search, Number.isInteger(group) && group > 0 ? group : null];
+    const total = (await pool.query(`SELECT count(*)::int AS n FROM customer c ${where}`, params)).rows[0].n;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(Math.max(toInt(req.query.page) || 1, 1), pages);
+    const [rows, groups] = await Promise.all([
+      pool.query(
+        `SELECT c.id, c.erp_customer_id AS "customerId", c.customer_name AS "customerName", c.nic_passport_no AS nic, c.company_name AS "companyName",
+                c.contact_number AS "contactNumber", c.alt_contact_number AS "altContactNumber", c.email,
+                cat.name AS "categoryName", g.name AS "groupName", c.loyalty_points::float AS "loyaltyPoints",
+                (SELECT COALESCE(json_agg(v.reg_no ORDER BY v.id), '[]'::json) FROM customer_vehicle v WHERE v.customer_id = c.id) AS vehicles,
+                (SELECT count(*)::int FROM job j WHERE j.customer_id = c.id) AS "jobCount",
+                (SELECT max(j.created_at) FROM job j WHERE j.customer_id = c.id) AS "lastJobAt"
+           FROM customer c
+           LEFT JOIN customer_category cat ON cat.id = c.customer_category_id
+           LEFT JOIN customer_group g ON g.id = c.customer_group_id
+           ${where}
+          ORDER BY c.id DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, params),
+      pool.query(`SELECT id, name FROM customer_group WHERE is_active ORDER BY sort_order, id`).catch(() => ({ rows: [] })),
+    ]);
+    return res.json({ rows: rows.rows, total, page, pageSize, groups: groups.rows });
+  } catch (error) {
+    console.error("Error loading customers page:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
 router.get("/customers/search", authenticateToken, async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (q.length < 2) return res.json([]);
@@ -1062,6 +1253,271 @@ const TAIL_OPEN = `(j.status = 'COMPLETED' AND EXISTS (SELECT 1 FROM job_stage t
        CASE WHEN COALESCE((to_jsonb(d)->>'has_free_inspection')::boolean, false) THEN (to_jsonb(d)->>'free_inspection_stage_no')::int END)))`;
 const OPEN_NOW = `(j.status = 'IN_PROGRESS' OR ${TAIL_OPEN})`;
 
+// false when a consultant opens an appointment of another consultant
+async function canOpenAppointment(req, a) {
+  const own = await ownJobsOf(req);
+  return own === null || Number(a.consultant_id) === own;
+}
+
+/* ------------------ Appointments ------------------
+   A vehicle that comes with an appointment does NOT start a job at registration: the CRM creates an APPOINTMENT (table job_appointment).
+   The Job Dashboard lists the appointments; "Create job" there starts the job (same as Start Job), "Cancel" cancels it.
+   POST /api/appointments               { customerId, consultantId, vehicleIds }  -> one appointment per vehicle (+ SMS to the customer, push to the consultant)
+   GET  /api/appointments?status=PENDING|CONVERTED|CANCELLED|ALL&search=
+   POST /api/appointments/:id/start-job { }                                       -> creates the job from the appointment
+   POST /api/appointments/:id/cancel
+----------------------------------------------------------------- */
+let apptReady = null;
+const ensureAppointments = () => (apptReady ||= pool.query(`
+  CREATE TABLE IF NOT EXISTS job_appointment (
+    id              SERIAL PRIMARY KEY,
+    customer_id     INTEGER NOT NULL,
+    vehicle_id      INTEGER NOT NULL,
+    consultant_id   INTEGER,
+    reg_no          TEXT,
+    appointment_date DATE NOT NULL,
+    appointment_time TIME,
+    department_id   INTEGER,
+    sales_officer   TEXT,
+    matter          TEXT,
+    status          TEXT NOT NULL DEFAULT 'PENDING',
+    job_id          INTEGER,
+    created_by      INTEGER,
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS job_appointment_status_idx ON job_appointment (status, appointment_date);
+  ALTER TABLE job_appointment ADD COLUMN IF NOT EXISTS cancel_reason TEXT, ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP, ADD COLUMN IF NOT EXISTS cancelled_by INTEGER;`).catch((e) => { apptReady = null; throw e; }));
+
+const apptNo = (id) => `APT-${String(id).padStart(5, "0")}`;
+const fmtApptDate = (d, t) => {
+  const dt = new Date(`${String(d).slice(0, 10)}T00:00:00`);
+  const day = dt.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  return t ? `${day} at ${String(t).slice(0, 5)}` : day;
+};
+
+// SMS to the customer: the appointment is confirmed (a failed SMS never breaks the request)
+const sendAppointmentSms = async (customerId, appts) => {
+  try {
+    if (!welcomeSms?.sendSms) { console.error("appointment sms: services/sms.service was not found"); return; }
+    welcomeSms.setPool?.(pool);
+    const c = await pool.query("SELECT customer_name, contact_number FROM customer WHERE id = $1", [customerId]);
+    const cu = c.rows[0];
+    if (!cu || !clean(cu.contact_number)) return;
+    const company = (await welcomeSms.getSmsSettings?.().catch(() => null))?.companyName || "KARUNARATHNE AUTO ZONE";
+    const first = String(cu.customer_name || "").trim().split(/\s+/)[0] || "Customer";
+    const list = appts.map((a) => `${a.regNo} on ${fmtApptDate(a.date, a.time)}`).join(", ");
+    const text = `Dear ${first}, your appointment for ${list} is confirmed. Please bring your vehicle on time. Thank you for choosing ${company}.`;
+    const out = await welcomeSms.sendSms(cu.contact_number, text, { kind: "appointment" });
+    if (out?.sent) console.log("appointment sms sent to", out.to); else console.error("appointment sms not sent:", out?.error || "unknown error");
+  } catch (e) { console.error("appointment sms:", e.message); }
+};
+
+router.post("/appointments", authenticateToken, async (req, res) => {
+  const userId = currentUserId(req);
+  const customerId = toInt(req.body?.customerId);
+  const consultantId = req.body?.consultantId ? toInt(req.body.consultantId) : NaN;
+  const vehicleIds = (Array.isArray(req.body?.vehicleIds) ? req.body.vehicleIds : []).map(toInt).filter((n) => Number.isInteger(n));
+  if (!Number.isInteger(customerId)) return res.status(400).json({ message: "Customer is required" });
+  if (!Number.isInteger(consultantId)) return res.status(400).json({ message: "Please select a consultant" });
+  if (!vehicleIds.length) return res.status(400).json({ message: "Select at least one vehicle" });
+  try {
+    await ensureAppointments();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const con = await client.query("SELECT id FROM admin_user WHERE id = $1 AND role_id = 2 AND lower(status) = 'active'", [consultantId]);
+      if (!con.rowCount) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Invalid consultant" }); }
+      const vs = await client.query(
+        `SELECT id, reg_no, appointment_date, left(appointment_time::text, 5) AS appointment_time, appointment_department_id, sales_officer, customer_matter
+           FROM customer_vehicle WHERE customer_id = $1 AND id = ANY($2::int[]) ORDER BY id`, [customerId, vehicleIds]);
+      if (!vs.rowCount) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Vehicle not found for this customer" }); }
+      const out = [];
+      for (const v of vs.rows) {
+        if (!v.appointment_date) { await client.query("ROLLBACK"); return res.status(400).json({ message: `${v.reg_no}: the appointment date is missing` }); }
+        // the same vehicle on the same day is not booked twice
+        const dup = await client.query("SELECT id FROM job_appointment WHERE vehicle_id = $1 AND appointment_date = $2 AND status = 'PENDING'", [v.id, v.appointment_date]);
+        if (dup.rowCount) { out.push({ id: dup.rows[0].id, appointmentNo: apptNo(dup.rows[0].id), regNo: v.reg_no, date: v.appointment_date, time: v.appointment_time, existing: true }); continue; }
+        const r = await client.query(
+          `INSERT INTO job_appointment (customer_id, vehicle_id, consultant_id, reg_no, appointment_date, appointment_time, department_id, sales_officer, matter, created_by)
+           VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::time, $7, $8, $9, $10) RETURNING id`,
+          [customerId, v.id, consultantId, v.reg_no, v.appointment_date, v.appointment_time || "", v.appointment_department_id, v.sales_officer, v.customer_matter, userId]);
+        out.push({ id: r.rows[0].id, appointmentNo: apptNo(r.rows[0].id), regNo: v.reg_no, date: v.appointment_date, time: v.appointment_time });
+      }
+      await client.query("COMMIT");
+      const fresh = out.filter((a) => !a.existing);
+      if (fresh.length) {
+        sendPushToUser(consultantId, { title: fresh.length > 1 ? `${fresh.length} new appointments` : "New appointment", body: fresh.map((a) => `${a.regNo} · ${fmtApptDate(a.date, a.time)}`).join(", "), tag: `new-appt-${fresh[0].id}` });
+        sendAppointmentSms(customerId, fresh);
+      }
+      return res.status(201).json({ message: "Appointment created", appointments: out });
+    } catch (e) { try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ } throw e; }
+    finally { client.release(); }
+  } catch (e) { console.error("Error creating appointment:", e); return res.status(500).json({ message: "Server error" }); }
+});
+
+/* ------------------ GET /api/bays/dashboard  (Job Dashboard > Bays) ------------------
+   Every bay of every department with the job(s) assigned to it right now.
+   A job is "in the bay" while it is in progress (OPEN_NOW) and its Team Allocation (Mechanical) / Bay Allocation (Wash) names the bay.
+   -> { departments: [{ id, name, bays: [{ id, name, isActive, jobs: [{ jobId, jobNo, regNo, customerName, contactNumber, stageNo, stageName, status,
+                                                                       teamName, leaderName, allocatedAt, consultantName }] }] }],
+        totals: { bays, active, occupied, free, inactive, jobs } }
+   Needs the bay tables (create_team_allocation_tables.sql / add_bay_allocation.sql); a missing allocation table is simply skipped. */
+router.get("/bays/dashboard", authenticateToken, async (req, res) => {
+  try {
+    const own = await ownJobsOf(req);   // a consultant sees only the bays that hold his own jobs
+    if (own === -1) return res.json({ departments: [], totals: { bays: 0, active: 0, occupied: 0, free: 0, inactive: 0, jobs: 0 } });
+    // a job whose work in the bay was finished on the bay laptop (bay_station.routes.js) has left the bay
+    const hasWork = (await pool.query("SELECT to_regclass('public.job_bay_work') AS t")).rows[0].t;
+    const notFinished = hasWork ? "AND NOT EXISTS (SELECT 1 FROM job_bay_work w WHERE w.job_id = x.job_id AND w.finished_at IS NOT NULL)" : "";
+    const jobSql = (src) => `
+      SELECT x.bay_id, x.bay_name, x.team_name, x.leader_name, x.allocated_at,
+             j.id AS job_id, j.job_no, j.reg_no, j.status, j.current_stage_no, m.name AS stage_name,
+             c.customer_name, c.contact_number, trim(concat(u.first_name, ' ', u.last_name)) AS consultant_name
+        FROM (${src}) x
+        JOIN job j ON j.id = x.job_id
+        JOIN customer c ON c.id = j.customer_id
+        LEFT JOIN department d ON d.id = j.department_id
+        LEFT JOIN job_stage_master m ON m.stage_no = j.current_stage_no
+        LEFT JOIN admin_user u ON u.id = j.consultant_id
+       WHERE ${OPEN_NOW} AND ($1::int IS NULL OR j.consultant_id = $1::int) ${notFinished}
+       ORDER BY x.allocated_at`;
+    const [bays, team, wash] = await Promise.all([
+      pool.query(`SELECT b.id, b.name, b.is_active AS "isActive", d.id AS "departmentId", d.name AS "departmentName"
+                    FROM department_bay b JOIN department d ON d.id = b.department_id
+                   WHERE d.is_active ORDER BY d.sort_order, d.id, b.sort_order, b.id`),
+      pool.query(jobSql(`SELECT job_id, bay_id, bay_name, team_name, team_leader_name AS leader_name, updated_at AS allocated_at FROM job_team_allocation`), [own]).catch((e) => { console.error("bay dashboard (team allocation):", e.message); return { rows: [] }; }),
+      pool.query(jobSql(`SELECT job_id, bay_id, bay_name, NULL::text AS team_name, NULL::text AS leader_name, updated_at AS allocated_at FROM job_bay_allocation`), [own]).catch((e) => { console.error("bay dashboard (bay allocation):", e.message); return { rows: [] }; }),
+    ]);
+    const deps = new Map(), byBay = new Map();
+    for (const b of bays.rows) {
+      if (!deps.has(b.departmentId)) deps.set(b.departmentId, { id: b.departmentId, name: b.departmentName, bays: [] });
+      const bay = { id: b.id, name: b.name, isActive: b.isActive, jobs: [] };
+      deps.get(b.departmentId).bays.push(bay); byBay.set(b.id, bay);
+    }
+    let jobs = 0;
+    const orphans = [];   // allocated to a bay that was removed: still shown, so the vehicle is not lost
+    for (const r of [...team.rows, ...wash.rows]) {
+      const job = { jobId: r.job_id, jobNo: r.job_no, regNo: r.reg_no, customerName: r.customer_name, contactNumber: r.contact_number, stageNo: r.current_stage_no, stageName: r.stage_name,
+                    status: r.status, teamName: r.team_name, leaderName: r.leader_name, allocatedAt: r.allocated_at, consultantName: r.consultant_name };
+      jobs += 1;
+      const bay = byBay.get(r.bay_id);
+      if (bay) bay.jobs.push(job); else orphans.push({ ...job, bayName: r.bay_name });
+    }
+    if (orphans.length) {
+      const grouped = new Map();
+      for (const o of orphans) { const k = o.bayName || "Unknown bay"; if (!grouped.has(k)) grouped.set(k, { id: `x-${k}`, name: k, isActive: false, removed: true, jobs: [] }); grouped.get(k).jobs.push(o); }
+      deps.set("x", { id: "x", name: "Removed bays", bays: [...grouped.values()] });
+    }
+    const all = [...deps.values()].flatMap((d) => d.bays);
+    const active = all.filter((b) => b.isActive).length;
+    const occupied = all.filter((b) => b.jobs.length > 0).length;
+    return res.json({
+      departments: [...deps.values()],
+      totals: { bays: all.length, active, occupied, free: all.filter((b) => b.isActive && b.jobs.length === 0).length, inactive: all.length - active, jobs },
+    });
+  } catch (error) {
+    console.error("Error loading the bay dashboard:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+router.get("/appointments", authenticateToken, async (req, res) => {
+  try {
+    await ensureAppointments();
+    const own = await ownJobsOf(req);   // a consultant sees only his own appointments
+    if (own === -1) return res.json({ rows: [], counts: { pending: 0, today: 0 } });
+    const status = ["PENDING", "CONVERTED", "CANCELLED", "ALL"].includes(req.query.status) ? req.query.status : "PENDING";
+    const search = String(req.query.search || "").trim().slice(0, 60) || null;
+    const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : null);   // ?from / ?to = the appointment date range (inclusive)
+    const from = day(req.query.from), to = day(req.query.to);
+    const r = await pool.query(
+      `SELECT a.id, a.status, a.reg_no AS "regNo", a.appointment_date::text AS "appointmentDate", left(a.appointment_time::text, 5) AS "appointmentTime",
+              a.sales_officer AS "salesOfficer", a.matter, a.customer_id AS "customerId", a.vehicle_id AS "vehicleId", a.consultant_id AS "consultantId", a.job_id AS "jobId",
+              c.customer_name AS "customerName", c.contact_number AS phone, trim(concat(u.first_name, ' ', u.last_name)) AS "consultantName", d.name AS "departmentName", j.job_no AS "jobNo",
+              a.created_at AS "createdAt", a.cancel_reason AS "cancelReason"
+         FROM job_appointment a
+         JOIN customer c ON c.id = a.customer_id
+         LEFT JOIN admin_user u ON u.id = a.consultant_id
+         LEFT JOIN department d ON d.id = a.department_id
+         LEFT JOIN job j ON j.id = a.job_id
+        WHERE ($1::text = 'ALL' OR a.status = $1::text)
+          AND ($2::int IS NULL OR a.consultant_id = $2::int)
+          AND ($3::text IS NULL OR a.reg_no ILIKE '%' || $3 || '%' OR c.customer_name ILIKE '%' || $3 || '%' OR c.contact_number ILIKE '%' || $3 || '%')
+          AND ($4::date IS NULL OR a.appointment_date >= $4::date)
+          AND ($5::date IS NULL OR a.appointment_date <= $5::date)
+        ORDER BY (a.status = 'PENDING') DESC, a.appointment_date ASC, a.appointment_time ASC NULLS LAST, a.id DESC
+        LIMIT 300`, [status, own, search, from, to]);
+    const k = await pool.query(
+      `SELECT count(*) FILTER (WHERE status = 'PENDING')::int AS pending,
+              count(*) FILTER (WHERE status = 'PENDING' AND appointment_date = CURRENT_DATE)::int AS today,
+              count(*) FILTER (WHERE status = 'PENDING' AND appointment_date < CURRENT_DATE)::int AS late
+         FROM job_appointment WHERE ($1::int IS NULL OR consultant_id = $1::int)`, [own]);
+    return res.json({ rows: r.rows.map((x) => ({ ...x, appointmentNo: apptNo(x.id) })), counts: k.rows[0] });
+  } catch (e) { console.error("Error loading appointments:", e); return res.status(500).json({ message: "Server error" }); }
+});
+
+// "Create job" from an appointment: the same job + stages as Start Job; the appointment becomes CONVERTED
+router.post("/appointments/:id/start-job", authenticateToken, async (req, res) => {
+  const userId = currentUserId(req);
+  const id = toInt(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid appointment" });
+  try {
+    await ensureAppointments();
+    const client = await pool.connect();
+    let job;
+    try {
+      await client.query("BEGIN");
+      const a = (await client.query("SELECT * FROM job_appointment WHERE id = $1 FOR UPDATE", [id])).rows[0];
+      if (!a) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Appointment not found" }); }
+      if (a.status !== "PENDING") { await client.query("ROLLBACK"); return res.status(409).json({ message: a.status === "CONVERTED" ? "A job was already created for this appointment" : "This appointment is cancelled" }); }
+      if (!(await canOpenAppointment(req, a))) { await client.query("ROLLBACK"); return res.status(403).json({ message: "This appointment belongs to another consultant" }); }
+      const seq = await client.query("SELECT nextval(pg_get_serial_sequence('job', 'id')) AS id");
+      const jobId = seq.rows[0].id, jobNo = `JOB-${String(jobId).padStart(5, "0")}`;
+      await client.query(
+        `INSERT INTO job
+           (id, job_no, customer_id, vehicle_id, consultant_id, reg_no, year_of_manufacture, mileage_km,
+            colour, chassis_no, engine_no, tyre_size, appointment_date, appointment_time, customer_matter, appointment_department_id, sales_officer, vehicle_type,
+            current_stage_no, status, created_by)
+         SELECT $1::int, $2, v.customer_id, v.id, $3::int, v.reg_no, v.year_of_manufacture, v.mileage_km,
+                v.colour, v.chassis_no, v.engine_no, v.tyre_size, $6::date, $7::time, $8, $9::int, $10, v.vehicle_type, $4::int, 'IN_PROGRESS', $11::int
+         FROM customer_vehicle v WHERE v.id = $5::int`,
+        [jobId, jobNo, a.consultant_id, INITIAL_COMPLETED_STAGES + 1, a.vehicle_id, a.appointment_date, a.appointment_time, a.matter, a.department_id, a.sales_officer, userId]);
+      await client.query(
+        `INSERT INTO job_stage (job_id, stage_no, status, started_at, completed_at, completed_by)
+         SELECT $1::int, stage_no,
+                CASE WHEN stage_no <= $2::int THEN 'COMPLETED' WHEN stage_no = $2::int + 1 THEN 'IN_PROGRESS' ELSE 'PENDING' END,
+                CASE WHEN stage_no <= $2::int + 1 THEN CURRENT_TIMESTAMP END,
+                CASE WHEN stage_no <= $2::int THEN CURRENT_TIMESTAMP END,
+                CASE WHEN stage_no <= $2::int THEN $3::int END
+         FROM job_stage_master`, [jobId, INITIAL_COMPLETED_STAGES, userId]);
+      await client.query("UPDATE job_appointment SET status = 'CONVERTED', job_id = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [id, jobId]);
+      await client.query("COMMIT");
+      job = { id: jobId, jobNo, regNo: a.reg_no, currentStageNo: INITIAL_COMPLETED_STAGES + 1, consultantId: a.consultant_id, customerId: a.customer_id };
+    } catch (e) { try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ } throw e; }
+    finally { client.release(); }
+    sendPushToUser(job.consultantId, { title: "New job assigned to you", body: `${job.jobNo} · ${job.regNo}`, tag: `new-job-${job.id}` });
+    sendJobStartedSms(job.customerId, [job]);
+    return res.status(201).json({ message: "Job created", jobs: [job] });
+  } catch (e) { console.error("Error creating the job from an appointment:", e); return res.status(500).json({ message: "Server error" }); }
+});
+
+router.post("/appointments/:id/cancel", authenticateToken, async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid appointment" });
+  const reason = clean(req.body?.reason)?.slice(0, 300) || null;
+  if (!reason) return res.status(400).json({ message: "Select or type the cancel reason" });
+  try {
+    await ensureAppointments();
+    const a = (await pool.query("SELECT id, consultant_id, status FROM job_appointment WHERE id = $1", [id])).rows[0];
+    if (!a) return res.status(404).json({ message: "Appointment not found" });
+    if (!(await canOpenAppointment(req, a))) return res.status(403).json({ message: "This appointment belongs to another consultant" });
+    if (a.status !== "PENDING") return res.status(409).json({ message: a.status === "CONVERTED" ? "A job was already created for this appointment" : "Already cancelled" });
+    await pool.query("UPDATE job_appointment SET status = 'CANCELLED', cancel_reason = $2, cancelled_at = CURRENT_TIMESTAMP, cancelled_by = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [id, reason, currentUserId(req)]);
+    return res.json({ message: "Appointment cancelled" });
+  } catch (e) { console.error("Error cancelling the appointment:", e); return res.status(500).json({ message: "Server error" }); }
+});
+
 // A live job whose current stage has been open longer than this is "overdue" (dashboard badge + Overdue tab)
 const OVERDUE_HOURS = 24;
 const overdueSql = (alias) => `(${alias}.status = 'IN_PROGRESS' AND EXISTS (
@@ -1091,6 +1547,11 @@ const JOB_COLUMNS = `SELECT
          j.current_stage_no                              AS "stageNo",
          COALESCE(d.has_job_activation, false)           AS "activationEnabled",
          ja.activated_at                                 AS "activatedAt",
+         bw.finished_at                                  AS "bayFinishedAt",
+         sj.job_no                                       AS "transferredFromJobNo",
+         sd.name                                         AS "transferredFromDept",
+         EXISTS (SELECT 1 FROM job cj WHERE cj.source_job_id = j.id) AS "transferredOut",
+         (ta.bay_id IS NOT NULL AND bw.finished_at IS NULL) AS "bayWorkPending",
          COALESCE(CASE WHEN j.current_stage_no = 6 AND COALESCE(d.has_bay_allocation, false) AND NOT COALESCE(d.has_team_allocation, false) THEN 'Bay Allocation'
                        WHEN COALESCE(d.has_spare_parts, false) AND j.current_stage_no = d.spare_parts_stage_no THEN 'Spare Part Review & Order'
                        WHEN COALESCE(d.has_job_inspection, false) AND j.current_stage_no = d.job_inspection_stage_no THEN 'Vehicle Job Inspection'
@@ -1132,7 +1593,17 @@ const JOB_FROM = `       FROM job j
        LEFT JOIN job_activation ja ON ja.job_id = j.id
        LEFT JOIN job_team_allocation ta ON ta.job_id = j.id
        LEFT JOIN job_bay_allocation ba ON ba.job_id = j.id
+       LEFT JOIN job_bay_work bw ON bw.job_id = j.id
+       LEFT JOIN job sj ON sj.id = j.source_job_id
+       LEFT JOIN department sd ON sd.id = sj.department_id
 `;
+// job_bay_work is created by the Bay Station on its first request; the jobs list joins it, so make sure it exists first (same columns, IF NOT EXISTS)
+let bayWorkReady = null;
+const ensureBayWork = () => (bayWorkReady ||= pool.query(`CREATE TABLE IF NOT EXISTS job_bay_work (
+    job_id INTEGER PRIMARY KEY REFERENCES job (id) ON DELETE CASCADE, bay_id INTEGER, started_at TIMESTAMP, started_by INTEGER, finished_at TIMESTAMP, finished_by INTEGER);
+    ALTER TABLE job ADD COLUMN IF NOT EXISTS source_job_id INTEGER`)
+  .catch((e) => { bayWorkReady = null; console.error("job_bay_work:", e.message); }));
+router.use(async (req, res, next) => { await ensureBayWork(); next(); });
  
 /* ------------------ GET /api/jobs (dashboards, tab counts) ------------------ */
 // Optional filter: GET /api/jobs?department=Mechanical  (used by the department dashboards)

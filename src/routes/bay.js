@@ -48,6 +48,45 @@ router.get("/bay-department/:name", authenticateToken, async (req, res) => {
   }
 });
 
+// Load of each bay: the jobs waiting / washing in it + their total estimated time.
+// The estimate of a wash job = the times chosen in the Customer Concern recording ("Time to wash 1 Hrs", "Drying and vacuum 30 Min" ...), read from the option names.
+const optionMinutes = (name) => {
+  const m = String(name || "").match(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b/i);
+  if (!m) return 0;
+  return /^h/i.test(m[2]) ? Number(m[1]) * 60 : Number(m[1]);
+};
+// Wash estimate: the Customer Concern recording saves "Estimated Time to Wash" and "Estimated Time to Drying and Vacuum" as decimal hours on job_complaint.
+// The column names are found at run time (any column with "wash" / "dry" in its name, e.g. est_wash_hours / est_dry_hours), so no name is guessed here.
+const washDry = (row) => {
+  const h = (re) => { const k = Object.keys(row || {}).find((x) => re.test(x) && !/(^id$|job_id|_by$|_at$|option)/i.test(x)); return k ? Number(row[k]) || 0 : 0; };
+  return { washMin: Math.round(h(/wash/i) * 60), dryMin: Math.round(h(/dry|vacuum/i) * 60) };
+};
+async function bayLoad(departmentId, excludeJobId) {
+  try {
+    const t = await pool.query("SELECT to_regclass('job_bay_work') AS bw, to_regclass('job_complaint') AS jc, to_regclass('job_complaint_option') AS jo");
+    const { bw, jc, jo } = t.rows[0];
+    const r = await pool.query(
+      `SELECT a.bay_id AS "bayId", j.id AS "jobId", ${jc ? `(SELECT to_jsonb(c) FROM job_complaint c WHERE c.job_id = j.id)` : "NULL::jsonb"} AS cj,
+              ${jc && jo ? `COALESCE((SELECT json_agg(o.option_name) FROM job_complaint c JOIN job_complaint_option o ON o.job_complaint_id = c.id
+                                WHERE c.job_id = j.id AND (o.list_title ~* '(time|dry)' OR o.option_name ~* '^\\s*\\d+(\\.\\d+)?\\s*(hrs?|hours?|mins?|minutes?)')), '[]'::json)` : "'[]'::json"} AS names
+         FROM job_bay_allocation a
+         JOIN job j ON j.id = a.job_id
+         ${bw ? "LEFT JOIN job_bay_work w ON w.job_id = j.id" : ""}
+        WHERE a.bay_id IN (SELECT id FROM department_bay WHERE department_id = $1)
+          AND j.status = 'IN_PROGRESS' AND j.id <> $2 ${bw ? "AND w.finished_at IS NULL" : ""}`, [departmentId, excludeJobId]);
+    const out = new Map();
+    for (const x of r.rows) {
+      const w = washDry(x.cj);
+      let mins = w.washMin + w.dryMin;
+      if (!mins) mins = (x.names || []).reduce((s, n) => s + optionMinutes(n), 0);   // old data: times typed as options
+      const o = out.get(Number(x.bayId)) || { jobs: 0, minutes: 0, noEstimate: 0 };
+      o.jobs += 1; o.minutes += mins; if (!mins) o.noEstimate += 1;
+      out.set(Number(x.bayId), o);
+    }
+    return out;
+  } catch (e) { console.error("wash bay load:", e.message); return new Map(); }   // never breaks the allocation screen
+}
+
 // GET /jobs/:id/bay-allocation -> job, the department's bays (inactive ones included, shown as "Inactive"), saved allocation
 router.get("/jobs/:id/bay-allocation", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
@@ -64,15 +103,16 @@ router.get("/jobs/:id/bay-allocation", authenticateToken, async (req, res) => {
     if (!job.departmentId) return res.status(409).json({ message: "This job has no department yet" });
     if (!job.hasBayAllocation) return res.status(409).json({ message: `Bay allocation is not used in the ${job.departmentName} department` });
 
-    const [bays, saved] = await Promise.all([
+    const [bays, saved, load] = await Promise.all([
       pool.query(`SELECT ${BAY_COLS} FROM department_bay WHERE department_id = $1 ORDER BY sort_order, id`, [job.departmentId]),
       pool.query(`SELECT bay_id AS "bayId", bay_name AS "bayName", updated_at AS "updatedAt" FROM job_bay_allocation WHERE job_id = $1`, [jobId]),
+      bayLoad(job.departmentId, jobId),
     ]);
     return res.json({
       job,
       bayStageNo: BAY_STAGE_NO,
       canAllocate: job.status === "IN_PROGRESS" && job.stageNo >= BAY_STAGE_NO,
-      bays: bays.rows,
+      bays: bays.rows.map((b) => { const l = load.get(Number(b.id)); return { ...b, jobCount: l?.jobs || 0, estMinutes: Math.round(l?.minutes || 0), noEstimate: l?.noEstimate || 0 }; }),
       allocation: saved.rows[0] || null,
     });
   } catch (error) {

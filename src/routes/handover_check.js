@@ -51,11 +51,12 @@ async function loadJob(db, jobId) {
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
             j.department_id AS "departmentId", d.name AS "departmentName",
             COALESCE(d.has_handover_check, false) AS "hasStage", d.handover_check_stage_no AS "thisStageNo",
+            EXISTS (SELECT 1 FROM job cj WHERE cj.source_job_id = j.id) AS "transferredOut",
             c.customer_name AS "customerName"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   return r.rows[0] || null;
 }
-const reached = (job) => ["IN_PROGRESS", "COMPLETED"].includes(job.status) && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
+const reached = (job) => !job.transferredOut && ["IN_PROGRESS", "COMPLETED"].includes(job.status) && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
 
 const sanitize = (b = {}) => {
   const ans = {};

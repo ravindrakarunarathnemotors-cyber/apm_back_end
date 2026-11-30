@@ -86,9 +86,16 @@ async function loadJob(db, jobId) {
             COALESCE(d.has_team_inspection, false) AS "hasStage", d.team_inspection_stage_no AS "thisStageNo",
             c.customer_name AS "customerName"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
-  return r.rows[0] || null;
+  const job = r.rows[0] || null;
+  if (job) {
+    // a job allocated to a bay is self-inspected only after the bay says "Work finished" (Bay Station)
+    job.bayPending = await db.query(
+      `SELECT (EXISTS (SELECT 1 FROM job_team_allocation WHERE job_id = $1 AND bay_id IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM job_bay_work WHERE job_id = $1 AND finished_at IS NOT NULL)) AS p`, [jobId]).then((x) => x.rows[0].p === true).catch(() => false);
+  }
+  return job;
 }
-const reached = (job) => job.status === "IN_PROGRESS" && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
+const reached = (job) => job.status === "IN_PROGRESS" && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo && !job.bayPending;
 
 // normalise what the browser sends
 function sanitize(b = {}) {

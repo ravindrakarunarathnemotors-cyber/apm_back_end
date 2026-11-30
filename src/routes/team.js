@@ -31,8 +31,6 @@ const toInt = (v) => {
 };
 const toBool = (v) => (v === true || v === "true" ? true : v === false || v === "false" ? false : null);
 
-const { requirePermission } = require("./permissions"); // action permissions: team.manage / bay.manage
-
 async function canManage(req) {
   if (MANAGE_ROLE_IDS.length === 0) return true;
   const n = currentUserId(req);
@@ -189,7 +187,7 @@ async function saveMembers(client, teamId, v) {
 }
 
 // POST /api/departments/:id/teams   { name, leaderId, subLeaderId?, memberIds?: [], bayId? | newBayName?, isActive? }
-router.post("/departments/:id/teams", authenticateToken, requirePermission("team.manage"), async (req, res) => {
+router.post("/departments/:id/teams", authenticateToken, manageOnly, async (req, res) => {
   const departmentId = toInt(req.params.id);
   if (!Number.isInteger(departmentId)) return res.status(400).json({ message: "Invalid department" });
   const { error, v } = readTeam(req.body || {});
@@ -240,7 +238,7 @@ router.post("/departments/:id/teams", authenticateToken, requirePermission("team
 });
 
 // PUT /api/teams/:id   { name, leaderId, subLeaderId?, memberIds?: [], isActive }
-router.put("/teams/:id", authenticateToken, requirePermission("team.manage"), async (req, res) => {
+router.put("/teams/:id", authenticateToken, manageOnly, async (req, res) => {
   const id = toInt(req.params.id);
   if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid team" });
   const { error, v } = readTeam(req.body || {});
@@ -305,7 +303,7 @@ const readBay = (b) => {
 };
 
 // POST /api/departments/:id/bays   { name, sortOrder?, isActive? }
-router.post("/departments/:id/bays", authenticateToken, requirePermission("bay.manage"), async (req, res) => {
+router.post("/departments/:id/bays", authenticateToken, manageOnly, async (req, res) => {
   const departmentId = toInt(req.params.id);
   if (!Number.isInteger(departmentId)) return res.status(400).json({ message: "Invalid department" });
   const { error, v } = readBay(req.body || {});
@@ -332,7 +330,7 @@ router.post("/departments/:id/bays", authenticateToken, requirePermission("bay.m
 });
 
 // PUT /api/bays/:id   { name, sortOrder?, isActive }
-router.put("/bays/:id", authenticateToken, requirePermission("bay.manage"), async (req, res) => {
+router.put("/bays/:id", authenticateToken, manageOnly, async (req, res) => {
   const id = toInt(req.params.id);
   if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid bay" });
   const { error, v } = readBay(req.body || {});
@@ -363,6 +361,37 @@ router.put("/bays/:id", authenticateToken, requirePermission("bay.manage"), asyn
 // GET /api/jobs/:id/team-allocation
 //   -> job, the department's teams and bays (inactive bays are included so they can be shown as "Inactive"),
 //      and the saved allocation (null if none yet)
+// How loaded is every bay of a department: jobs allocated to it that are not finished yet + the total estimated time of those jobs
+// (the estimate comes from the Customer Approval stage: est_hours + est_days). ONE grouped query for all the bays, so the screen stays fast.
+const WORK_HOURS_PER_DAY = 8;   // an "estimated day" counts as this many working hours
+let _tbl = null;
+const loadTables = async () => {
+  if (_tbl) return _tbl;
+  try {
+    const r = await pool.query(`SELECT to_regclass('job_bay_allocation') IS NOT NULL AS ba, to_regclass('job_bay_work') IS NOT NULL AS bw, to_regclass('job_customer_approval') IS NOT NULL AS ca`);
+    _tbl = r.rows[0];
+  } catch (_) { _tbl = { ba: false, bw: false, ca: false }; }
+  return _tbl;
+};
+async function bayLoad(departmentId, excludeJobId) {
+  try {
+    const t = await loadTables();
+    const alloc = `SELECT job_id, bay_id FROM job_team_allocation${t.ba ? " UNION ALL SELECT job_id, bay_id FROM job_bay_allocation" : ""}`;
+    const r = await pool.query(
+      `SELECT a.bay_id AS "bayId", count(DISTINCT j.id)::int AS jobs,
+              ${t.ca ? `COALESCE(SUM(COALESCE(ap.est_hours, 0) * 60 + COALESCE(ap.est_days, 0) * ${WORK_HOURS_PER_DAY} * 60), 0)::float` : "0::float"} AS minutes,
+              ${t.ca ? `count(*) FILTER (WHERE COALESCE(ap.est_hours, 0) = 0 AND COALESCE(ap.est_days, 0) = 0)::int` : "count(*)::int"} AS "noEstimate"
+         FROM (${alloc}) a
+         JOIN job j ON j.id = a.job_id
+         ${t.bw ? "LEFT JOIN job_bay_work w ON w.job_id = j.id" : ""}
+         ${t.ca ? "LEFT JOIN job_customer_approval ap ON ap.job_id = j.id" : ""}
+        WHERE a.bay_id IN (SELECT id FROM department_bay WHERE department_id = $1)
+          AND j.status = 'IN_PROGRESS' AND j.id <> $2 ${t.bw ? "AND w.finished_at IS NULL" : ""}
+        GROUP BY a.bay_id`, [departmentId, excludeJobId]);
+    return new Map(r.rows.map((x) => [Number(x.bayId), x]));
+  } catch (e) { console.error("bay load:", e.message); return new Map(); }   // never breaks the allocation screen
+}
+
 router.get("/jobs/:id/team-allocation", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
   if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
@@ -380,7 +409,7 @@ router.get("/jobs/:id/team-allocation", authenticateToken, async (req, res) => {
     if (!job.departmentId) return res.status(409).json({ message: "This job has no department yet" });
     if (!job.hasTeamAllocation) return res.status(409).json({ message: `Team allocation is not used in the ${job.departmentName} department` });
 
-    const [teams, bays, saved] = await Promise.all([
+    const [teams, bays, saved, load] = await Promise.all([
       loadTeams(pool, job.departmentId),
       pool.query(`SELECT ${BAY_COLS} FROM department_bay WHERE department_id = $1 ORDER BY sort_order, id`, [job.departmentId]),
       pool.query(
@@ -391,6 +420,7 @@ router.get("/jobs/:id/team-allocation", authenticateToken, async (req, res) => {
          FROM job_team_allocation WHERE job_id = $1`,
         [jobId]
       ),
+      bayLoad(job.departmentId, jobId),
     ]);
 
     return res.json({
@@ -399,7 +429,7 @@ router.get("/jobs/:id/team-allocation", authenticateToken, async (req, res) => {
       canAllocate: job.status === "IN_PROGRESS" && job.stageNo >= TEAM_STAGE_NO,
       canManage: await canManage(req),
       teams,
-      bays: bays.rows,
+      bays: bays.rows.map((b) => { const l = load.get(Number(b.id)); return { ...b, jobCount: l?.jobs || 0, estMinutes: Math.round(l?.minutes || 0), noEstimate: l?.noEstimate || 0 }; }),
       allocation: saved.rows[0] || null,
     });
   } catch (error) {
