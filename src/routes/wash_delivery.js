@@ -59,7 +59,7 @@ async function loadJob(db, jobId) {
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   return r.rows[0] || null;
 }
-const reached = (job) => job.status === "IN_PROGRESS" && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
+const reached = (job) => ["IN_PROGRESS", "COMPLETED"].includes(job.status) && job.hasStage && job.thisStageNo && job.stageNo >= job.thisStageNo;
 
 const sanitize = (b = {}) => ({
   checks: [...new Set((Array.isArray(b.checks) ? b.checks : []).filter((k) => KEYS.includes(k)))],
@@ -244,7 +244,7 @@ router.post("/jobs/:id/wash-delivery/otp/override", authenticateToken, requireOv
   } catch (e) { console.error("wash delivery otp override:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
-/* POST /jobs/:id/wash-delivery/complete   { checks, answer: "YES" }   every item ticked + the OTP verified */
+/* POST /jobs/:id/wash-delivery/complete   { checks, answer: "YES" }   every item ticked (the OTP is not required any more) */
 router.post("/jobs/:id/wash-delivery/complete", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
   if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
@@ -258,8 +258,7 @@ router.post("/jobs/:id/wash-delivery/complete", authenticateToken, async (req, r
     const job = await loadJob(client, jobId);
     if (!job) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Job not found" }); }
     if (!reached(job)) { await client.query("ROLLBACK"); return res.status(409).json({ message: "This job is not ready for this stage" }); }
-    const otp = await client.query("SELECT verified_at FROM job_wash_delivery_otp WHERE job_id = $1", [jobId]);
-    if (!otp.rows[0]?.verified_at) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Send the OTP to the customer and verify it to release the vehicle" }); }
+    // the OTP step is switched off (the window has no OTP section): the vehicle is released with the checklist only
     const uid = currentUserId(req);
     await save(client, jobId, { ...d, note: null }, uid);
     const h = await client.query("SELECT completed_at FROM job_wash_delivery WHERE job_id = $1 FOR UPDATE", [jobId]);

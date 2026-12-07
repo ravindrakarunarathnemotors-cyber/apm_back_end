@@ -94,32 +94,27 @@ router.post("/jobs/:id/job-end/confirm", authenticateToken, async (req, res) => 
     if (h.rows[0].copied_at) { await client.query("ROLLBACK"); return res.status(409).json({ message: "Already confirmed" }); }
     const uid = currentUserId(req);
     await client.query("UPDATE job_end SET copied_at = CURRENT_TIMESTAMP, copied_by = $2 WHERE job_id = $1", [jobId, uid]);
-    let stageNo = job.stageNo;
+    let stageNo = job.stageNo, jobEnded = false;
     if (job.stageNo === job.thisStageNo) {
       const next = job.thisStageNo + 1;
       await client.query(`UPDATE job_stage SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, job.thisStageNo, uid]);
-      const has = await client.query("SELECT 1 FROM job_stage_master WHERE stage_no = $1", [next]);   // the last stage has no next one
-      if (has.rowCount > 0) {
-        await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next]);
-        await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next, jobId]);
-        stageNo = next;
-        // A job that was transferred to another department has no Handover Readiness stage: skip it.
-        const hv = await client.query(
-          `SELECT d.handover_check_stage_no AS n FROM department d WHERE d.id = $1 AND COALESCE(d.has_handover_check, false)`, [job.departmentId]);
-        const moved = await client.query("SELECT 1 FROM job WHERE source_job_id = $1 LIMIT 1", [jobId]);
-        if (hv.rows[0]?.n === next && moved.rowCount > 0) {
-          await client.query(`UPDATE job_stage SET status = 'COMPLETED', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, next, uid]);
-          const nx = await client.query("SELECT 1 FROM job_stage_master WHERE stage_no = $1", [next + 1]);
-          if (nx.rowCount > 0) {
-            await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next + 1]);
-            await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next + 1, jobId]);
-            stageNo = next + 1;
-          }
+      // A job that was transferred to another department ends here: the stages after Job Completed are not opened and the job is Completed.
+      const moved = await client.query("SELECT 1 FROM job WHERE source_job_id = $1 LIMIT 1", [jobId]);
+      if (moved.rowCount > 0) {
+        jobEnded = true;
+        await client.query("UPDATE job_stage SET status = 'COMPLETED', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no > $2 AND status <> 'COMPLETED'", [jobId, job.thisStageNo, uid]);   // the stages after Job Completed are not used any more (also keeps the job out of the "in progress" lists)
+        await client.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'IN_PROGRESS'", [jobId]);
+      } else {
+        const has = await client.query("SELECT 1 FROM job_stage_master WHERE stage_no = $1", [next]);   // the last stage has no next one
+        if (has.rowCount > 0) {
+          await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next]);
+          await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next, jobId]);
+          stageNo = next;
         }
       }
     }
     await client.query("COMMIT");
-    return res.json({ message: "Confirmed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
+    return res.json({ message: "Confirmed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo || jobEnded });
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
     console.error("job end confirm:", e.code, e.message);

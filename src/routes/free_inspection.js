@@ -143,6 +143,8 @@ router.post("/jobs/:id/free-inspection/complete", authenticateToken, async (req,
         stageNo = next;
       }
     }
+    // Free Inspection Schedule completed: the job is COMPLETED now (job tables / dashboards show Completed)
+    if (job.stageNo === job.thisStageNo) await client.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'IN_PROGRESS'", [jobId]);
     await client.query("COMMIT");
     return res.json({ message: "GREAT JOB", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
   } catch (e) {

@@ -13,6 +13,8 @@ dayjs.extend(timezone);
 const router = express.Router();
 
 // Sub categories: inventory_category.parent_id (NULL = main category). Runs once at start; safe to run again.
+pool.query("ALTER TABLE job_spare_parts ADD COLUMN IF NOT EXISTS drying_issued_notified_at timestamptz").catch((e) => console.error("drying_issued_notified_at column:", e.message));   // Wash Drying Area: the consultant was told that Inventory issued everything
+pool.query("ALTER TABLE stock_movement ADD COLUMN IF NOT EXISTS technician_signature text").catch((e) => console.error("technician_signature column:", e.message));   // the technician's signature when a part is issued (PNG data URL)
 pool.query("ALTER TABLE inventory_category ADD COLUMN IF NOT EXISTS parent_id integer REFERENCES inventory_category(id) ON DELETE SET NULL")
   .catch((e) => console.error("inventory_category.parent_id:", e.code, e.message));
 // Item master: manufacturer, country of origin, HS code, QR code, warranty (months), material classification
@@ -112,10 +114,13 @@ async function consumeLayers(client, partId, locationId, qty) {      // FIFO: re
 async function layerSync(client, partId) {       // item's current price / cost / average = what the FRONT (oldest remaining) layer says
   const f = (await client.query("SELECT unit_cost::float AS c, sell_price::float AS p FROM stock_layer WHERE part_id = $1 AND qty_left > 0 ORDER BY received_at, id LIMIT 1", [partId])).rows[0];
   const a = (await client.query("SELECT COALESCE(SUM(qty_left),0)::float AS q, COALESCE(SUM(qty_left*unit_cost),0)::float AS v FROM stock_layer WHERE part_id = $1 AND qty_left > 0", [partId])).rows[0];
-  if (f) await client.query("UPDATE spare_part SET cost_price = CASE WHEN $2 > 0 THEN $2 ELSE cost_price END, price = CASE WHEN $3 > 0 THEN $3 ELSE price END, avg_cost = CASE WHEN $4 > 0 THEN ROUND($5::numeric / $4::numeric, 2) ELSE avg_cost END WHERE id = $1", [partId, f.c, f.p, a.q, a.v]);
+  if (f) await client.query("UPDATE spare_part SET cost_price = CASE WHEN $2::numeric > 0 THEN $2::numeric ELSE cost_price END, price = CASE WHEN $3::numeric > 0 THEN $3::numeric ELSE price END, avg_cost = CASE WHEN $4::numeric > 0 THEN ROUND($5::numeric / $4::numeric, 2) ELSE avg_cost END WHERE id = $1", [partId, f.c, f.p, a.q, a.v]);
 }
 
-async function postMovement(client, { partId, locationId, type, qty, unitCost = 0, sellPrice = 0, jobId = null, refNo = null, note = null, userId = null, technician = null, batchNo = null, expiry = null, skipBatch = false }) {
+// the technician's signature (PNG data URL from the signature pad); anything else is ignored
+const cleanSignature = (v) => (typeof v === "string" && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(v) && v.length <= 300000 ? v : null);
+
+async function postMovement(client, { partId, locationId, type, qty, unitCost = 0, sellPrice = 0, jobId = null, refNo = null, note = null, userId = null, technician = null, signature = null, batchNo = null, expiry = null, skipBatch = false }) {
   await client.query("INSERT INTO stock_balance (part_id, location_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", [partId, locationId]);
   const b = await client.query("SELECT qty_on_hand::float AS q FROM stock_balance WHERE part_id = $1 AND location_id = $2 FOR UPDATE", [partId, locationId]);
   const part = await client.query("SELECT id, stock_qty::float AS total, avg_cost::float AS avg, price::float AS price, track_batch FROM spare_part WHERE id = $1 FOR UPDATE", [partId]);
@@ -134,15 +139,15 @@ async function postMovement(client, { partId, locationId, type, qty, unitCost = 
   else await client.query("INSERT INTO stock_layer (part_id, location_id, qty_in, qty_left, unit_cost, sell_price, ref_no, move_type) VALUES ($1,$2,$3,$3,$4,$5,$6,$7)", [partId, locationId, qty, moveCost, sellPrice > 0 ? sellPrice : part.rows[0].price, refNo, type]);
 
   await client.query(
-    `INSERT INTO stock_movement (part_id, location_id, move_type, qty, unit_cost, job_id, ref_no, note, created_by, technician)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-    [partId, locationId, type, qty, moveCost, jobId, refNo, note, userId, technician]);
+    `INSERT INTO stock_movement (part_id, location_id, move_type, qty, unit_cost, job_id, ref_no, note, created_by, technician, technician_signature)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [partId, locationId, type, qty, moveCost, jobId, refNo, note, userId, technician, signature]);
   if (part.rows[0].track_batch && !skipBatch) {      // oil / coolant / brake fluid ... : keep batch + expiry
     if (qty < 0) await consumeBatches(client, partId, locationId, -qty);
     else await addBatch(client, partId, locationId, qty, batchNo || (type === "GRN" ? "NO-BATCH" : type === "RETURN" ? "RETURNED" : "OTHER"), expiry, moveCost);
   }
   await client.query("UPDATE stock_balance SET qty_on_hand = qty_on_hand + $3 WHERE part_id = $1 AND location_id = $2", [partId, locationId, qty]);
-  await client.query("UPDATE spare_part SET stock_qty = GREATEST(0, ROUND(stock_qty + $2)::int), avg_cost = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [partId, qty, avg]);
+  await client.query("UPDATE spare_part SET stock_qty = GREATEST(0, ROUND(stock_qty + $2::numeric)::int), avg_cost = $3::numeric, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [partId, qty, avg]);
   await layerSync(client, partId);
 }
 router.postMovement = postMovement;
@@ -184,7 +189,7 @@ router.post("/inventory/categories", authenticateToken, async (req, res) => {
     } else parentId = null;
     const r = await pool.query(
       `INSERT INTO inventory_category (name, kind, parent_id, sort_order) VALUES ($1, $2, $3, COALESCE((SELECT MAX(sort_order) FROM inventory_category), 0) + 1)
-       ON CONFLICT (name) DO UPDATE SET is_active = true RETURNING id`, [name, kind, parentId]);
+       ON CONFLICT (name) DO UPDATE SET is_active = true, parent_id = COALESCE(EXCLUDED.parent_id, inventory_category.parent_id) RETURNING id`, [name, kind, parentId]);
     return res.status(201).json({ message: "Added", id: r.rows[0].id });
   } catch (e) { console.error("add category:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
@@ -494,7 +499,7 @@ router.post("/inventory/movements", authenticateToken, async (req, res) => {
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
     if (e.expose) return res.status(e.status).json({ message: e.message });
-    console.error("post movement:", e.code, e.message);
+    console.error("post movement:", e.code, e.message, "| body:", JSON.stringify({ type, partId, locationId, qty: b.qty, unitCost: b.unitCost, sellPrice: b.sellPrice, batchNo: b.batchNo, expiryDate: b.expiryDate }), "| where:", e.where || e.routine || "");
     return res.status(500).json({ message: "Server error" });
   } finally { client.release(); }
 });
@@ -533,7 +538,7 @@ router.get("/inventory/dashboard", authenticateToken, async (req, res) => {
     ]);
     const orders = await pool.query(`
       SELECT COUNT(*) FILTER (WHERE completed_at IS NULL AND NOT no_parts_needed)::int AS "openOrders",
-             COUNT(*) FILTER (WHERE completed_at IS NULL AND link_sent_at IS NOT NULL AND logistics_updated_at IS NULL)::int AS "waitingLogistics"
+             COUNT(*) FILTER (WHERE completed_at IS NULL AND link_sent_at IS NOT NULL AND logistics_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM job_spare_part dr WHERE dr.job_id = job_spare_parts.job_id AND dr.drying_req = true))::int AS "waitingLogistics"
       FROM job_spare_parts`);
     const quotes = await pool.query(`SELECT COUNT(*) FILTER (WHERE status <> 'QUOTED')::int AS "pendingQuotes" FROM job_spare_quote q WHERE NOT ${customerProvides('q.job_id', '-q.id')}`);
     const adj = await pool.query("SELECT COUNT(*)::int AS \"pendingAdjustments\" FROM stock_adjustment WHERE status = 'PENDING'");
@@ -549,30 +554,86 @@ const customerProvides = (jobExpr, idExpr) => `EXISTS (SELECT 1 FROM job_custome
 // An Extra Job Scope the customer has not confirmed yet has status 'OPEN': its spare parts are shown, but cannot be reserved / issued until the customer approves it.
 const extraPending = (alias) => `COALESCE((SELECT e.status FROM job_extra_scope e WHERE e.id = ${alias}.extra_scope_id), '') = 'OPEN'`;
 
+// PUSH to the consultant of a Wash job: Inventory has issued EVERY part that the Drying Area asked for (sent once; a new / changed request line arms it again)
+let pushFn;
+function pushService() {
+  if (pushFn !== undefined) return pushFn;
+  pushFn = null;
+  const fsx = require("node:fs"), pathx = require("node:path");
+  let found = ["push.routes", "push", "pushRoutes", "push.route", "push_routes", "notification.routes", "notifications"].map((n) => `./${n}`);
+  try { found = found.concat(fsx.readdirSync(__dirname).filter((x) => /^push.*\.js$/i.test(x) && x !== pathx.basename(__filename)).map((x) => `./${x}`)); } catch (_) { /* ignore */ }
+  for (const pth of found) {
+    try { const m = require(pth); if (typeof m?.sendPushToUser === "function") { pushFn = m.sendPushToUser; break; } }
+    catch (e) { if (e.code !== "MODULE_NOT_FOUND" || !String(e.message).includes(pth.replace("./", ""))) console.error(`push file ${pth}:`, e.message); }
+  }
+  return pushFn;
+}
+async function notifyDryingIssued(jobId) {
+  try {
+    const r = await pool.query(
+      `SELECT j.job_no AS "jobNo", j.reg_no AS "regNo", j.consultant_id AS "consultantId",
+              COUNT(*) FILTER (WHERE l.part_id IS NOT NULL)::int AS total,
+              COUNT(*) FILTER (WHERE l.part_id IS NOT NULL AND l.issued_qty - l.returned_qty < l.qty)::int AS open
+         FROM job j JOIN job_spare_part l ON l.job_id = j.id AND l.drying_req = true
+        WHERE j.id = $1 GROUP BY j.id`, [jobId]);
+    const x = r.rows[0];
+    if (!x || x.total === 0 || x.open > 0) return;                                    // not a Drying Area request, or something is still to issue
+    const claim = await pool.query("UPDATE job_spare_parts SET drying_issued_notified_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND drying_issued_notified_at IS NULL RETURNING job_id", [jobId]);
+    if (!claim.rowCount) return;                                                      // already told
+    if (!x.consultantId) { console.log(`[drying issued] ${x.jobNo}: no consultant on the job, no push`); return; }
+    const send = pushService();
+    if (!send) { console.error("drying issued push: the push file (exports sendPushToUser) was not found in this folder"); return; }
+    await send(x.consultantId, { title: "Spare parts issued", body: `Drying Area · ${x.regNo} (${x.jobNo}): Inventory issued all the requested parts.`, url: process.env.DRYING_ISSUED_PUSH_URL || "/job-dashboard", tag: `drying-issued-${jobId}` });
+    console.log(`[drying issued] ${x.jobNo}: push sent to consultant ${x.consultantId}`);
+  } catch (e) { console.error("drying issued push:", e.message); }
+}
+
+// GET /inventory/movements/:id/signature -> who took the part and their signature (PNG data URL), shown by the small icon on an issued part line
+router.get("/inventory/movements/:id/signature", authenticateToken, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+  try {
+    const r = await pool.query(
+      `SELECT m.id, m.technician, m.technician_signature AS signature, (-m.qty)::float AS qty, m.created_at AS "createdAt", p.name AS part, j.job_no AS "jobNo"
+         FROM stock_movement m JOIN spare_part p ON p.id = m.part_id LEFT JOIN job j ON j.id = m.job_id
+        WHERE m.id = $1 AND m.move_type = 'ISSUE'`, [id]);
+    if (!r.rowCount) return res.status(404).json({ message: "Not found" });
+    return res.json(r.rows[0]);
+  } catch (e) { console.error("movement signature:", e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
 // GET /inventory/spare-orders?status=open|waiting|done|all   -> spare part requirement lists of all jobs
 router.get("/inventory/spare-orders", authenticateToken, async (req, res) => {
   const status = ["open", "waiting", "done", "all"].includes(req.query.status) ? req.query.status : "open";
   try {
     const r = await pool.query(
       `SELECT j.id AS "jobId", j.job_no AS "jobNo", j.reg_no AS "regNo", d.name AS department, c.customer_name AS "customerName",
-              sp.no_parts_needed AS "noParts", sp.link_sent_at AS "linkSentAt", sp.logistics_updated_at AS "logisticsUpdatedAt", sp.completed_at AS "completedAt",
+              sp.no_parts_needed AS "noParts", sp.link_sent_at AS "linkSentAt", COALESCE(sp.logistics_updated_at, CASE WHEN EXISTS (SELECT 1 FROM job_spare_part dr WHERE dr.job_id = sp.job_id AND dr.drying_req = true) THEN sp.link_sent_at END) AS "logisticsUpdatedAt", sp.completed_at AS "completedAt",
               COALESCE(it.lines, '[]'::json) AS lines,
               COALESCE(it.total, 0)::float AS total, COALESCE(it.issued_value, 0)::float AS "issuedValue",
               (SELECT COUNT(*) FROM job_spare_quote q WHERE q.job_id = j.id AND q.status <> 'QUOTED' AND NOT ${customerProvides('q.job_id', '-q.id')})::int AS "pendingQuotes",
-              (SELECT CASE WHEN a.decision IS NOT NULL OR a.completed_at IS NOT NULL THEN 'APPROVED' ELSE 'PENDING' END
-                 FROM job_customer_approval a WHERE a.job_id = j.id) AS "approval"
+              (SELECT CASE WHEN z.ca = 'APPROVED' OR z.dr = 'APPROVED' THEN 'APPROVED' ELSE COALESCE(z.ca, z.dr) END
+                 FROM (SELECT
+                         (SELECT CASE WHEN a.decision IS NOT NULL OR a.completed_at IS NOT NULL THEN 'APPROVED' ELSE 'PENDING' END
+                            FROM job_customer_approval a WHERE a.job_id = j.id) AS ca,
+                         -- Wash: the washer marks "customer approved" when a Drying Area request is sent (those lines carry drying_approved_at)
+                         (SELECT CASE WHEN COUNT(*) = 0 THEN NULL
+                                      WHEN COUNT(*) FILTER (WHERE (to_jsonb(d)->>'drying_approved_at') IS NULL) = 0 THEN 'APPROVED' ELSE 'PENDING' END
+                            FROM job_spare_part d WHERE d.job_id = j.id AND COALESCE((to_jsonb(d)->>'drying_req')::boolean, false)) AS dr) z) AS "approval"
        FROM job_spare_parts sp
        JOIN job j ON j.id = sp.job_id JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id
        LEFT JOIN LATERAL (
          SELECT json_agg(json_build_object('id', id, 'partId', part_id, 'manual', (part_id IS NULL), 'name', name, 'brand', brand, 'quality', quality, 'qty', qty, 'unitPrice', unit_price::float,
-                                          'stockStatus', stock_status, 'extraSeq', (SELECT e.seq FROM job_extra_scope e WHERE e.id = job_spare_part.extra_scope_id), 'extraStatus', (SELECT e.status FROM job_extra_scope e WHERE e.id = job_spare_part.extra_scope_id), 'reserved', reserved_qty::float, 'issued', issued_qty::float, 'returned', returned_qty::float,
+                                          'stockStatus', stock_status, 'extraSeq', (SELECT e.seq FROM job_extra_scope e WHERE e.id = job_spare_part.extra_scope_id), 'extraStatus', (SELECT e.status FROM job_extra_scope e WHERE e.id = job_spare_part.extra_scope_id), 'awaitingApproval', (COALESCE((to_jsonb(job_spare_part)->>'drying_req')::boolean, false) AND (to_jsonb(job_spare_part)->>'drying_approved_at') IS NULL), 'reserved', reserved_qty::float, 'issued', issued_qty::float, 'returned', returned_qty::float,
+                                          'takenBy', (SELECT m.technician FROM stock_movement m WHERE m.job_id = job_spare_part.job_id AND m.part_id = job_spare_part.part_id AND m.move_type = 'ISSUE' AND m.technician IS NOT NULL ORDER BY m.id DESC LIMIT 1),
+                                          'signMoveId', (SELECT m.id FROM stock_movement m WHERE m.job_id = job_spare_part.job_id AND m.part_id = job_spare_part.part_id AND m.move_type = 'ISSUE' AND m.technician_signature IS NOT NULL ORDER BY m.id DESC LIMIT 1),
                                           'available', COALESCE((SELECT SUM(b.qty_on_hand - b.qty_reserved) FROM stock_balance b WHERE b.part_id = job_spare_part.part_id), 0)::float) ORDER BY id) AS lines,
                 SUM(qty * unit_price) AS total,
                 SUM((issued_qty - returned_qty) * unit_price) AS issued_value
          FROM job_spare_part WHERE job_id = j.id AND NOT ${customerProvides('job_spare_part.job_id', 'job_spare_part.id')}) it ON true
        WHERE ($1 = 'all')
           OR ($1 = 'open' AND (NOT EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) OR EXISTS (SELECT 1 FROM job_spare_part x WHERE x.job_id = j.id AND x.qty - (x.issued_qty - x.returned_qty) > 0 AND NOT ${customerProvides('x.job_id', 'x.id')} AND NOT ${extraPending('x')}) OR EXISTS (SELECT 1 FROM job_spare_quote z WHERE z.job_id = j.id AND z.status <> 'QUOTED' AND NOT ${customerProvides('z.job_id', '-z.id')})))
-          OR ($1 = 'waiting' AND EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) AND sp.link_sent_at IS NOT NULL AND sp.logistics_updated_at IS NULL)
+          OR ($1 = 'waiting' AND (EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) OR EXISTS (SELECT 1 FROM job_spare_part w WHERE w.job_id = j.id AND w.drying_src = true)) AND sp.link_sent_at IS NOT NULL AND sp.logistics_updated_at IS NULL)
           OR ($1 = 'done' AND EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) AND NOT EXISTS (SELECT 1 FROM job_spare_part x WHERE x.job_id = j.id AND x.qty - (x.issued_qty - x.returned_qty) > 0 AND NOT ${customerProvides('x.job_id', 'x.id')} AND NOT ${extraPending('x')}) AND NOT EXISTS (SELECT 1 FROM job_spare_quote z WHERE z.job_id = j.id AND z.status <> 'QUOTED' AND NOT ${customerProvides('z.job_id', '-z.id')}) AND EXISTS (SELECT 1 FROM job_spare_part y WHERE y.job_id = j.id AND NOT ${customerProvides('y.job_id', 'y.id')}))
        ORDER BY sp.updated_at DESC LIMIT 200`, [status]);
     return res.json(r.rows);
@@ -602,6 +663,43 @@ router.put("/inventory/quotes/:id", authenticateToken, async (req, res) => {
     await pool.query("UPDATE job_spare_parts SET logistics_updated_at = CURRENT_TIMESTAMP WHERE job_id = (SELECT job_id FROM job_spare_quote WHERE id = $1)", [id]);
     return res.json({ message: "Saved" });
   } catch (e) { console.error("quote price:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// POST /inventory/quotes/:id/replace { partId, qty? }
+// A third-party quotation the company orders and receives into Inventory: the quotation is REPLACED by the chosen inventory item
+// (a normal spare part line of the job, priced from the item) and can then be issued to the technician like any other part.
+router.post("/inventory/quotes/:id/replace", authenticateToken, async (req, res) => {
+  const id = toInt(req.params.id), partId = toInt(req.body?.partId), qty = clean(req.body?.qty) === null ? 1 : toQty(req.body.qty);
+  if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid quotation" });
+  if (!Number.isInteger(partId)) return res.status(400).json({ message: "Select the inventory item" });
+  if (Number.isNaN(qty) || qty <= 0) return res.status(400).json({ message: "Enter a valid quantity" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const q = (await client.query("SELECT id, job_id AS \"jobId\", extra_scope_id AS \"extraScopeId\" FROM job_spare_quote WHERE id = $1 FOR UPDATE", [id])).rows[0];
+    if (!q) throw fail(404, "Quotation not found (it may already be replaced)");
+    const x = (await client.query("SELECT id, name, brand, quality, price::float AS price, is_active AS \"isActive\" FROM spare_part WHERE id = $1", [partId])).rows[0];
+    if (!x) throw fail(404, "Item not found");
+    if (!x.isActive) throw fail(400, "This item is not active");
+    const avail = Number((await client.query("SELECT COALESCE(SUM(qty_on_hand - qty_reserved), 0)::float AS a FROM stock_balance WHERE part_id = $1", [partId])).rows[0].a) || 0;
+    const ins = await client.query(
+      `INSERT INTO job_spare_part (job_id, part_id, name, brand, quality, qty, unit_price, price_source, stock_status, extra_scope_id, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'CATALOG', $8, $9, $10) RETURNING id`,
+      [q.jobId, x.id, x.name, x.brand, x.quality, qty, x.price, avail > 0 ? "IN_STOCK" : "OUT_OF_STOCK", q.extraScopeId, currentUserId(req)]);
+    await client.query("DELETE FROM job_spare_quote WHERE id = $1", [id]);
+    await client.query("UPDATE job_spare_parts SET logistics_updated_at = COALESCE(logistics_updated_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE job_id = $1", [q.jobId]);
+    const seq = q.extraScopeId ? (await client.query("SELECT seq, status FROM job_extra_scope WHERE id = $1", [q.extraScopeId])).rows[0] : null;
+    await client.query("COMMIT");
+    return res.status(201).json({
+      message: "Replaced",
+      line: { id: ins.rows[0].id, partId: x.id, manual: false, name: x.name, brand: x.brand, quality: x.quality, qty, unitPrice: x.price, reserved: 0, issued: 0, returned: 0, available: avail, extraSeq: seq?.seq ?? null, extraStatus: seq?.status ?? null },
+    });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
+    if (e.expose) return res.status(e.status).json({ message: e.message });
+    console.error("replace quote:", e.code, e.message);
+    return res.status(500).json({ message: "Server error" });
+  } finally { client.release(); }
 });
 
 // GET /inventory/movements?type=&q=   -> the whole stock ledger
@@ -638,11 +736,13 @@ router.post("/inventory/jobs/:jobId/parts/:lineId/:action", authenticateToken, a
     await client.query("BEGIN");
     const l = await client.query(
       `SELECT l.id, l.part_id AS "partId", l.qty::float AS qty, l.reserved_qty::float AS reserved, l.issued_qty::float AS issued, l.returned_qty::float AS returned,
-              l.reserve_location_id AS "reserveLoc", l.issue_location_id AS "issueLoc", j.job_no AS "jobNo", (SELECT e.status FROM job_extra_scope e WHERE e.id = l.extra_scope_id) AS "extraStatus"
+              l.reserve_location_id AS "reserveLoc", l.issue_location_id AS "issueLoc", j.job_no AS "jobNo", (SELECT e.status FROM job_extra_scope e WHERE e.id = l.extra_scope_id) AS "extraStatus",
+              (COALESCE((to_jsonb(l)->>'drying_req')::boolean, false) AND (to_jsonb(l)->>'drying_approved_at') IS NULL) AS "awaitingApproval"
        FROM job_spare_part l JOIN job j ON j.id = l.job_id WHERE l.id = $1 AND l.job_id = $2 FOR UPDATE OF l`, [lineId, jobId]);
     if (l.rowCount === 0) throw fail(404, "Spare part line not found");
     const line = l.rows[0];
     if ((action === "reserve" || action === "issue") && line.extraStatus === "OPEN") throw fail(409, "This part belongs to an Extra Job Scope the customer has not approved yet. Reserve / issue it after the approval.");
+    if ((action === "reserve" || action === "issue") && line.awaitingApproval) throw fail(409, "Customer approval is not marked for this Drying Area request. It can be reserved / issued after the washer sends the request with \"Customer approved: Yes\".");
     if (!line.partId) throw fail(400, "This line is not linked to an inventory item (manual price). Stock cannot be moved.");
     const netIssued = line.issued - line.returned;
     const needed = Math.max(0, line.qty - netIssued - line.reserved);   // still to reserve / issue
@@ -681,7 +781,7 @@ router.post("/inventory/jobs/:jobId/parts/:lineId/:action", authenticateToken, a
       if (fromReserved > 0) {
         await client.query("UPDATE stock_balance SET qty_reserved = GREATEST(0, qty_reserved - $3) WHERE part_id = $1 AND location_id = $2", [line.partId, loc, fromReserved]);
       }
-      await postMovement(client, { partId: line.partId, locationId: loc, type: "ISSUE", qty: -qty, jobId, refNo: line.jobNo, note, userId, technician: clean(b.technician)?.slice(0, 80) || null });
+      await postMovement(client, { partId: line.partId, locationId: loc, type: "ISSUE", qty: -qty, jobId, refNo: line.jobNo, note, userId, technician: clean(b.technician)?.slice(0, 80) || null, signature: cleanSignature(b.technicianSignature) });
       await client.query(
         `UPDATE job_spare_part SET issued_qty = issued_qty + $2, reserved_qty = reserved_qty - $3, issue_location_id = $4,
                 reserve_location_id = CASE WHEN reserved_qty - $3 <= 0 THEN NULL ELSE reserve_location_id END, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [lineId, qty, fromReserved, loc]);
@@ -694,6 +794,7 @@ router.post("/inventory/jobs/:jobId/parts/:lineId/:action", authenticateToken, a
       await client.query("UPDATE job_spare_part SET returned_qty = returned_qty + $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [lineId, qty]);
     }
     await client.query("COMMIT");
+    if (action === "issue") notifyDryingIssued(jobId);   // Wash Drying Area: everything issued -> push to the consultant
     return res.json({ message: "Done" });
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }

@@ -46,9 +46,7 @@ const toInt = (v) => {
 // A job whose Job End is done has status COMPLETED, but while a later stage the department uses is still open it counts as in progress
 // (the same rule as the Jobs tables). Needs the aliases j (job) and d (department).
 const TAIL_OPEN = `(j.status = 'COMPLETED' AND EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.status <> 'COMPLETED' AND ts.stage_no IN (
-       CASE WHEN COALESCE((to_jsonb(d)->>'has_handover_check')::boolean, false) THEN (to_jsonb(d)->>'handover_check_stage_no')::int END,
-       CASE WHEN COALESCE((to_jsonb(d)->>'has_delivery_review')::boolean, false) THEN (to_jsonb(d)->>'delivery_review_stage_no')::int END,
-       CASE WHEN COALESCE((to_jsonb(d)->>'has_free_inspection')::boolean, false) THEN (to_jsonb(d)->>'free_inspection_stage_no')::int END)))`;
+       CASE WHEN COALESCE((to_jsonb(d)->>'has_handover_check')::boolean, false) THEN (to_jsonb(d)->>'handover_check_stage_no')::int END)))`;   // only Handover Readiness keeps a completed job in progress
 const OPEN_NOW = `(j.status = 'IN_PROGRESS' OR ${TAIL_OPEN})`;
 
 let ready = null;
@@ -208,6 +206,25 @@ router.get("/bay-station/bays", authenticateToken, async (req, res) => {
   } catch (e) { console.error("bay station bays:", e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
+// GET /bay-station/job-status?ids=1,2,3 -> { "1": { bayName, state: "WAITING" | "WORKING" | "HOLD", since, holdReason }, ... }
+// Jobs sent to a bay that the bay has not finished yet (the Jobs table shows a badge until the bay finishes). Jobs without a bay / already finished are left out.
+router.get("/bay-station/job-status", authenticateToken, async (req, res) => {
+  const ids = [...new Set(String(req.query.ids || "").split(",").map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 200);
+  if (ids.length === 0) return res.json({});
+  try {
+    await ensure();
+    const r = await pool.query(
+      `SELECT a.job_id AS "jobId", a.bay_name AS "bayName", a.updated_at AS "allocatedAt", w.started_at AS "startedAt", w.on_hold_at AS "holdAt", w.hold_reason AS "holdReason"
+         FROM job_bay_allocation a LEFT JOIN job_bay_work w ON w.job_id = a.job_id
+        WHERE a.job_id = ANY($1::int[]) AND w.finished_at IS NULL`, [ids]);
+    const out = {};
+    r.rows.forEach((x) => {
+      out[x.jobId] = { bayName: x.bayName, state: x.holdAt ? "HOLD" : x.startedAt ? "WORKING" : "WAITING", since: x.holdAt || x.startedAt || x.allocatedAt, holdReason: x.holdReason || null };
+    });
+    return res.json(out);
+  } catch (e) { console.error("bay job status:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
 router.get("/bay-station/:bayId", authenticateToken, async (req, res) => {
   const bayId = toInt(req.params.bayId);
   if (!Number.isInteger(bayId)) return res.status(400).json({ message: "Invalid bay" });
@@ -328,7 +345,10 @@ router.post("/bay-station/jobs/:jobId/start", authenticateToken, jobLock, async 
 
 // "Your vehicle's work is finished" SMS to the customer (template workFinished in Settings > SMS; same SMS service as the other customer messages)
 const smsSvc = tryLoad(["../services/sms.service", "./sms.service", "../sms.service"]);
+// SWITCH: the customer SMS on "Work finished" is OFF. To send it again set  BAY_FINISH_SMS=true  in the backend .env and restart.
+const FINISH_SMS = String(process.env.BAY_FINISH_SMS || "").toLowerCase() === "true";
 const notifyCustomerFinished = async (jobId) => {
+  if (!FINISH_SMS) return;
   try {
     if (!smsSvc?.sendSms || !smsSvc?.renderSms) { console.error("bay station finish sms: services/sms.service was not found"); return; }
     smsSvc.setPool?.(pool);

@@ -1245,12 +1245,10 @@ async function canOpenJob(req, jobId) {
   return r.rowCount > 0;
 }
 
-// A job whose Job End is done has status COMPLETED, but while a later stage the department uses (Handover / Delivery Review / Free Inspection) is still open,
+// A job whose Job End is done has status COMPLETED, but while its Handover Readiness stage is still open,
 // the Jobs tables and counts treat it as IN PROGRESS (the stored status is not changed). Needs the aliases j (job) and d (department).
 const TAIL_OPEN = `(j.status = 'COMPLETED' AND EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.status <> 'COMPLETED' AND ts.stage_no IN (
-       CASE WHEN COALESCE((to_jsonb(d)->>'has_handover_check')::boolean, false) THEN (to_jsonb(d)->>'handover_check_stage_no')::int END,
-       CASE WHEN COALESCE((to_jsonb(d)->>'has_delivery_review')::boolean, false) THEN (to_jsonb(d)->>'delivery_review_stage_no')::int END,
-       CASE WHEN COALESCE((to_jsonb(d)->>'has_free_inspection')::boolean, false) THEN (to_jsonb(d)->>'free_inspection_stage_no')::int END)))`;
+       CASE WHEN COALESCE((to_jsonb(d)->>'has_handover_check')::boolean, false) THEN (to_jsonb(d)->>'handover_check_stage_no')::int END)))`;   // only Handover Readiness keeps a completed job in progress
 const OPEN_NOW = `(j.status = 'IN_PROGRESS' OR ${TAIL_OPEN})`;
 
 // false when a consultant opens an appointment of another consultant

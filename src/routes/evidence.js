@@ -361,7 +361,7 @@ router.put("/jobs/:id/vehicle-evidence", authenticateToken, async (req, res) => 
       await client.query("UPDATE job SET updated_at = CURRENT_TIMESTAMP WHERE id = $1", [jobId]);
     }
     await client.query("COMMIT");
-    const sms = await smsEvidenceLink(req, jobId); // update -> SMS the customer link again
+    const sms = await smsEvidenceLink(req, jobId, null, true); // update -> SMS the customer link again
     return res.json({ message: "Vehicle evidence saved", currentStageNo, sms });
   } catch (error) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
@@ -378,7 +378,7 @@ router.get("/jobs/:id/pre-evidence", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
   if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
   try {
-    const j = await pool.query(`SELECT id, job_no AS "jobNo", reg_no AS "regNo", status, department_id AS "departmentId",
+    const j = await pool.query(`SELECT id, job_no AS "jobNo", reg_no AS "regNo", status, department_id AS "departmentId", current_stage_no AS "stageNo",
       (SELECT COALESCE(NULLIF(c.alt_contact_number, ''), c.contact_number) FROM customer c WHERE c.id = job.customer_id) AS "whatsappNumber"
       FROM job WHERE id = $1`, [jobId]);
     if (j.rowCount === 0) return res.status(404).json({ message: "Job not found" });
@@ -388,7 +388,7 @@ router.get("/jobs/:id/pre-evidence", authenticateToken, async (req, res) => {
     ]);
     return res.json({
       job: j.rows[0], files: files.rows, propertyInside: ev.rows[0]?.propertyInside ?? null, remark: ev.rows[0]?.remark ?? "", link: ev.rows[0] ? { linkToken: ev.rows[0].linkToken, linkSentAt: ev.rows[0].linkSentAt, smsSentAt: ev.rows[0].smsSentAt, smsSentTo: ev.rows[0].smsSentTo } : null,
-      canAdd: j.rows[0].status === "IN_PROGRESS" && !j.rows[0].departmentId,
+      canAdd: j.rows[0].status === "IN_PROGRESS" && (!j.rows[0].departmentId || j.rows[0].stageNo === 4),   // a job transferred from another department already has its department but still starts at stage 4
     });
   } catch (error) {
     console.error("Error loading pre-evidence:", error.code, error.message);
@@ -404,9 +404,9 @@ router.put("/jobs/:id/pre-evidence", authenticateToken, async (req, res) => {
   const remark = clean(req.body?.remark);
   if (remark && remark.length > 2000) return res.status(400).json({ message: "The remark is too long (max 2000 characters)" });
   try {
-    const j = await pool.query("SELECT status, department_id FROM job WHERE id = $1", [jobId]);
+    const j = await pool.query("SELECT status, department_id, current_stage_no FROM job WHERE id = $1", [jobId]);
     if (j.rowCount === 0) return res.status(404).json({ message: "Job not found" });
-    if (j.rows[0].status !== "IN_PROGRESS" || j.rows[0].department_id) return res.status(409).json({ message: "The department is already selected" });
+    if (j.rows[0].status !== "IN_PROGRESS" || (j.rows[0].department_id && j.rows[0].current_stage_no !== 4)) return res.status(409).json({ message: "The department is already selected" });
     await pool.query(
       `INSERT INTO job_evidence (job_id, property_inside, more_details, saved_by) VALUES ($1, $2, $3, $4)
        ON CONFLICT (job_id) DO UPDATE SET property_inside = EXCLUDED.property_inside, more_details = EXCLUDED.more_details,
@@ -416,7 +416,7 @@ router.put("/jobs/:id/pre-evidence", authenticateToken, async (req, res) => {
     // evidence complete (photos + property answer [+ property photos]) -> SMS the customer link
     const f = await pool.query(`SELECT COUNT(*) FILTER (WHERE category <> 'PROPERTY' OR category IS NULL)::int AS general, COUNT(*) FILTER (WHERE category = 'PROPERTY')::int AS property FROM job_evidence_file WHERE job_id = $1`, [jobId]);
     const complete = f.rows[0].general > 0 && (propertyInside === false || f.rows[0].property > 0);
-    const sms = complete ? await smsEvidenceLink(req, jobId) : null;
+    const sms = complete ? await smsEvidenceLink(req, jobId, null, true) : null;
     return res.json({ message: "Saved", propertyInside, sms });
   } catch (error) {
     console.error("Error saving pre-evidence:", error.code, error.message);
@@ -451,7 +451,7 @@ router.post("/jobs/:id/vehicle-evidence/files", authenticateToken, async (req, r
     );
     if (job.rowCount === 0) return res.status(404).json({ message: "Job not found" });
     const j = job.rows[0];
-    const preDepartment = !j.department_id; // photos taken BEFORE the department is selected (no checklist item then)
+    const preDepartment = !j.department_id || j.current_stage_no === 4; // (a transferred job has its department but is still at stage 4) // photos taken BEFORE the department is selected (no checklist item then)
     if (preDepartment) {
       if (j.status !== "IN_PROGRESS") return res.status(409).json({ message: "This job is not open" });
       if (itemId !== null) return res.status(400).json({ message: "Invalid checklist item" });
@@ -497,8 +497,13 @@ router.delete("/vehicle-evidence/files/:id", authenticateToken, async (req, res)
  
 // After every evidence save: make sure the customer link exists and SMS it to the customer (WhatsApp / alternative number first,
 // then the main mobile). Never throws - returns { sent, to?, error? } for the window to show.
-async function smsEvidenceLink(req, jobId, phoneOverride = null) {
+async function smsEvidenceLink(req, jobId, phoneOverride = null, auto = false) {
   try {
+    // a job transferred from another department: the customer already got the evidence report, so it is not sent automatically again ("Send by SMS" still works)
+    if (auto) {
+      const t = await pool.query("SELECT 1 FROM job WHERE id = $1 AND source_job_id IS NOT NULL", [jobId]);
+      if (t.rowCount > 0) return { sent: false, skipped: true };
+    }
     const r = await pool.query(
       `SELECT j.reg_no, e.link_token,
               COALESCE(NULLIF(c.alt_contact_number, ''), c.contact_number) AS phone, c.contact_number AS main_phone
@@ -556,7 +561,7 @@ router.get("/public/vehicle-evidence/:token", async (req, res) => {
   try {
     const r = await pool.query(
       `SELECT e.job_id, e.more_details AS "moreDetails", e.updated_at AS "updatedAt", j.job_no AS "jobNo", j.reg_no AS "regNo", d.name AS "departmentName",
-              CASE WHEN d.id IS NULL THEN 'UPLOAD_ONLY' ELSE COALESCE(d.evidence_mode, 'FULL') END AS "evidenceMode",
+              CASE WHEN d.id IS NULL OR j.current_stage_no = 4 THEN 'UPLOAD_ONLY' ELSE COALESCE(d.evidence_mode, 'FULL') END AS "evidenceMode",
               e.property_inside AS "propertyInside"
        FROM job_evidence e JOIN job j ON j.id = e.job_id LEFT JOIN department d ON d.id = j.department_id
        WHERE e.link_token = $1`,
@@ -573,4 +578,3 @@ router.get("/public/vehicle-evidence/:token", async (req, res) => {
 });
  
 module.exports = router;
- 

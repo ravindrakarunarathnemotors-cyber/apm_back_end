@@ -132,6 +132,40 @@ const DDL = [
   details    jsonb
 )`,
   `CREATE INDEX IF NOT EXISTS invoice_audit_invoice_idx ON public.invoice_audit (invoice_id, at DESC)`,
+  // Finance > Cheque Register (cheque.routes.js): one row per cheque a customer paid with, and its history. Created here too, so the invoice queries never meet a missing table.
+  `CREATE TABLE IF NOT EXISTS public.cheque (
+  id                 serial PRIMARY KEY,
+  payment_id         integer NOT NULL UNIQUE,
+  invoice_id         integer NOT NULL,
+  cheque_no          varchar(40) NOT NULL,
+  bank_name          varchar(80) NOT NULL,
+  cheque_date        date NOT NULL,
+  amount             numeric(14,2) NOT NULL,
+  drawer_name        varchar(120),
+  status             varchar(12) NOT NULL DEFAULT 'PENDING',
+  received_at        date NOT NULL DEFAULT CURRENT_DATE,
+  deposit_account_id integer,
+  deposited_at       date,
+  cleared_at         date,
+  returned_at        date,
+  return_reason      varchar(200),
+  return_fee         numeric(14,2),
+  note               text,
+  created_by         integer,
+  created_at         timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at         timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`,
+  `CREATE INDEX IF NOT EXISTS cheque_status_idx ON public.cheque (status, cheque_date)`,
+  `CREATE INDEX IF NOT EXISTS cheque_invoice_idx ON public.cheque (invoice_id)`,
+  `CREATE TABLE IF NOT EXISTS public.cheque_event (
+  id        bigserial PRIMARY KEY,
+  cheque_id integer NOT NULL,
+  at        timestamptz NOT NULL DEFAULT now(),
+  user_id   integer,
+  status    varchar(12) NOT NULL,
+  note      text
+)`,
+  `CREATE INDEX IF NOT EXISTS cheque_event_idx ON public.cheque_event (cheque_id, at)`,
   // the end-of-day cash count (Sales Report > Day close). A closed day keeps the figures of that moment; "reopen" keeps the old record.
   `CREATE TABLE IF NOT EXISTS public.day_close (
   id            serial PRIMARY KEY,
@@ -266,7 +300,7 @@ const fmtMoney = (n) => Number(n || 0).toLocaleString("en-LK", { minimumFraction
 const fmtDisc = (mode, v) => (Number(v) > 0 ? (mode === "PERCENT" ? `${Number(v)}%` : `Rs. ${fmtMoney(v)}`) : "none");
 // the item leaves the stock (counter sale) / comes back (line removed): one movement in the stock ledger
 async function stockOut(db, { partId, qty, invoiceNo, userId }) {
-  const inv = loadSibling(["inventory.routes", "inventory"]);
+  const inv = loadSibling(["inventory.routes", "inventory", "Inventory"]);
   const bal = await db.query("SELECT location_id AS loc, (qty_on_hand - qty_reserved)::float AS free FROM stock_balance WHERE part_id = $1 AND qty_on_hand - qty_reserved >= $2 ORDER BY qty_on_hand DESC LIMIT 1", [partId, qty]);
   if (!bal.rowCount) {
     const t = await db.query("SELECT COALESCE(SUM(qty_on_hand - qty_reserved), 0)::float AS free FROM stock_balance WHERE part_id = $1", [partId]);
@@ -276,7 +310,7 @@ async function stockOut(db, { partId, qty, invoiceNo, userId }) {
   return bal.rows[0].loc;
 }
 async function stockBack(db, { partId, qty, locationId, invoiceNo, userId }) {
-  const inv = loadSibling(["inventory.routes", "inventory"]);
+  const inv = loadSibling(["inventory.routes", "inventory", "Inventory"]);
   const loc = locationId || (await db.query("SELECT id FROM stock_location WHERE is_active ORDER BY id LIMIT 1")).rows[0]?.id;
   if (loc) await inv.postMovement(db, { partId, locationId: loc, type: "RETURN", qty, refNo: invoiceNo, note: "Counter sale line removed", userId });
 }
@@ -407,7 +441,7 @@ async function jobInfo(db, jobId) {
   const r = await db.query(
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo", d.name AS "departmentName",
             c.customer_name AS "customerName", c.contact_number AS "contactNumber",
-            (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL
+            (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'requires_initial_approval')::boolean, false) AND COALESCE((to_jsonb(d)->>'has_dept_transfer')::boolean, false) AND (to_jsonb(d)->>'dept_transfer_stage_no') IS NOT NULL AND (j.current_stage_no > (to_jsonb(d)->>'dept_transfer_stage_no')::int OR EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.stage_no = (to_jsonb(d)->>'dept_transfer_stage_no')::int AND ts.status = 'COMPLETED'))) OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL
               AND (j.current_stage_no > (to_jsonb(d)->>'job_end_stage_no')::int
                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS "isCompleted",
             (SELECT jsonb_build_object('reason', cn.reason, 'inspectionFee', cn.inspection_fee::float, 'cancelledAt', cn.cancelled_at,
@@ -456,8 +490,9 @@ async function view(db, rootId, saleId = null) {
                      disc_mode AS "discMode", disc_value::float AS "discValue", disc_amount::float AS "discAmount", (amount - disc_amount)::float AS net,
                      COALESCE((SELECT SUM(rl.qty) FROM sales_return_line rl WHERE rl.invoice_line_id = invoice_line.id), 0)::float AS "returnedQty" FROM invoice_line WHERE invoice_id = $1 ORDER BY sort_order, id`, [inv.id]),
     db.query(`SELECT p.id, p.amount::float AS amount, p.method, COALESCE(p.reference, '') AS reference, COALESCE(p.note, '') AS note, to_char(p.paid_at, 'YYYY-MM-DD') AS "paidAt", p.voided_at AS "voidedAt", p.tendered::float AS tendered, to_char(p.due_date, 'YYYY-MM-DD') AS "dueDate",
-                     trim(concat(u.first_name, ' ', u.last_name)) AS "receivedByName"
-              FROM invoice_payment p LEFT JOIN admin_user u ON u.id = p.received_by WHERE p.invoice_id = $1 ORDER BY p.paid_at, p.id`, [inv.id]),
+                     trim(concat(u.first_name, ' ', u.last_name)) AS "receivedByName",
+                     ch.id AS "chequeId", ch.status AS "chequeStatus", ch.bank_name AS "chequeBank", to_char(ch.cheque_date, 'YYYY-MM-DD') AS "chequeDate", ch.drawer_name AS "chequeDrawer", ch.return_reason AS "chequeReturnReason"
+              FROM invoice_payment p LEFT JOIN admin_user u ON u.id = p.received_by LEFT JOIN public.cheque ch ON ch.payment_id = p.id WHERE p.invoice_id = $1 ORDER BY p.paid_at, p.id`, [inv.id]),
     cachedSettings(db),
     cachedCompany(db),
     inv.isSale ? returnsOf(db, inv.id) : Promise.resolve([]),
@@ -486,7 +521,7 @@ router.get("/list", authenticateToken, async (req, res) => {
     const [rows, sum] = await Promise.all([
       pool.query(
         `SELECT i.id, i.invoice_no AS "invoiceNo", i.job_id AS "jobId", CASE WHEN i.job_id IS NULL THEN 's' || i.id ELSE i.job_id::text END AS ref, (i.job_id IS NULL AND i.cancelled_job_id IS NULL) AS "isSale", (i.cancelled_job_id IS NOT NULL) AS "isCancelFee",
-                COALESCE(j.job_no, cj.job_no) AS "jobNo", j.status AS "jobStatus", (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL               AND (j.current_stage_no > (to_jsonb(d)->>'job_end_stage_no')::int                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS "jobDone", COALESCE(j.reg_no, i.sale_reg_no) AS "regNo", COALESCE(c.customer_name, i.sale_customer_name) AS "customerName",
+                COALESCE(j.job_no, cj.job_no) AS "jobNo", j.status AS "jobStatus", (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'requires_initial_approval')::boolean, false) AND COALESCE((to_jsonb(d)->>'has_dept_transfer')::boolean, false) AND (to_jsonb(d)->>'dept_transfer_stage_no') IS NOT NULL AND (j.current_stage_no > (to_jsonb(d)->>'dept_transfer_stage_no')::int OR EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.stage_no = (to_jsonb(d)->>'dept_transfer_stage_no')::int AND ts.status = 'COMPLETED'))) OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL               AND (j.current_stage_no > (to_jsonb(d)->>'job_end_stage_no')::int                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS "jobDone", COALESCE(j.reg_no, i.sale_reg_no) AS "regNo", COALESCE(c.customer_name, i.sale_customer_name) AS "customerName",
                 i.status, i.subtotal::float AS subtotal, i.discount_amount::float AS discount, i.tax_amount::float AS tax, i.total::float AS total, i.paid_amount::float AS paid,
                 GREATEST(i.total - i.paid_amount, 0)::float AS balance, i.created_at AS "createdAt",
                 (SELECT MAX(p.paid_at) FROM invoice_payment p WHERE p.invoice_id = i.id AND p.voided_at IS NULL AND p.method <> 'CREDIT') AS "lastPaidAt",
@@ -761,7 +796,10 @@ router.get("/sale-parts", authenticateToken, async (req, res) => {
           WHERE p.is_active AND ($1::text IS NULL OR p.name ILIKE '%' || $1 || '%' OR p.part_no ILIKE '%' || $1 || '%' OR p.brand ILIKE '%' || $1 || '%' OR p.sku ILIKE '%' || $1 || '%' OR p.barcode = $1)
           ORDER BY (p.barcode = $1 OR p.part_no = $1 OR p.sku = $1) DESC NULLS LAST, p.name LIMIT 30)
        SELECT m.id, m.name, m.part_no AS "partNo", m.brand, m.quality, m.unit, m.price::float AS price, m.barcode, m.sku,
-              COALESCE((SELECT SUM(b.qty_on_hand - b.qty_reserved) FROM stock_balance b WHERE b.part_id = m.id), 0)::float AS available
+              COALESCE((SELECT SUM(b.qty_on_hand - b.qty_reserved) FROM stock_balance b WHERE b.part_id = m.id), 0)::float AS available,
+              -- FIFO selling layers (oldest first): a sale of N pieces is priced layer by layer
+              COALESCE((SELECT json_agg(json_build_object('qty', l.qty_left::float, 'price', l.sell_price::float) ORDER BY l.received_at, l.id)
+                          FROM stock_layer l WHERE l.part_id = m.id AND l.qty_left > 0), '[]'::json) AS layers
          FROM m ORDER BY m.name`, [q]);
     return res.json(r.rows);
   } catch (e) { console.error("sale parts:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
@@ -875,7 +913,7 @@ router.post("/sale", authenticateToken, async (req, res) => {
 const RETURN_REASONS = ["Wrong part", "Defective", "Customer changed mind", "Other"];
 const RETURN_DAYS = Number(process.env.RETURN_DAYS ?? 14);          // 0 = no limit
 async function stockReturned(db, { partId, qty, locationId, refNo, userId }) {
-  const inv = loadSibling(["inventory.routes", "inventory"]);
+  const inv = loadSibling(["inventory.routes", "inventory", "Inventory"]);
   const loc = locationId || (await db.query("SELECT id FROM stock_location WHERE is_active ORDER BY id LIMIT 1")).rows[0]?.id;
   if (loc) await inv.postMovement(db, { partId, locationId: loc, type: "RETURN", qty, refNo, note: "Sales return", userId });
 }
@@ -970,7 +1008,7 @@ router.post("/jobs/:id/returns", authenticateToken, (req, res) => withInvoice(re
 router.post("/jobs/:id/payments", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
   if (root) {                                               // a job invoice takes money only after the job is completed (counter sales have no job)
-    const j = (await db.query(`SELECT j.status, (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL
+    const j = (await db.query(`SELECT j.status, (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'requires_initial_approval')::boolean, false) AND COALESCE((to_jsonb(d)->>'has_dept_transfer')::boolean, false) AND (to_jsonb(d)->>'dept_transfer_stage_no') IS NOT NULL AND (j.current_stage_no > (to_jsonb(d)->>'dept_transfer_stage_no')::int OR EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.stage_no = (to_jsonb(d)->>'dept_transfer_stage_no')::int AND ts.status = 'COMPLETED'))) OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL
               AND (j.current_stage_no > (to_jsonb(d)->>'job_end_stage_no')::int
                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS done
          FROM job j LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [root])).rows[0];
@@ -1001,8 +1039,26 @@ router.post("/jobs/:id/payments", authenticateToken, (req, res) => withInvoice(r
     if (!dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) return { error: "Select the date the customer will pay by" };
     if (dueDate < (paidAt || new Date().toISOString().slice(0, 10))) return { error: "The due date cannot be before the credit date" };
   }
-  await db.query("INSERT INTO invoice_payment (invoice_id, amount, method, reference, note, paid_at, received_by, tendered, due_date) VALUES ($1, $2, $3, $4, $5, COALESCE($6::date, CURRENT_DATE), $7, $8, $9::date)",
+  // cheque: the number, the bank and the date written on it (a later date = a post-dated cheque); it goes to the Cheque Register as PENDING
+  let chq = null;
+  if (b.method === "CHEQUE") {
+    const no = clean(b.reference)?.slice(0, 40), bk = clean(b.chequeBank)?.slice(0, 80), cd = clean(b.chequeDate), dr = clean(b.drawerName)?.slice(0, 120);
+    if (!no) return { error: "Enter the cheque number" };
+    if (!bk) return { error: "Enter the bank of the cheque" };
+    if (!cd || !/^\d{4}-\d{2}-\d{2}$/.test(cd)) return { error: "Enter the date on the cheque" };
+    const dup = await db.query("SELECT invoice_id FROM public.cheque WHERE lower(cheque_no) = lower($1) AND lower(bank_name) = lower($2) AND status IN ('PENDING','DEPOSITED','CLEARED') LIMIT 1", [no, bk]);
+    if (dup.rowCount) return { error: "A cheque with this number and bank is already in the Cheque Register" };
+    chq = { no, bk, cd, dr };
+  }
+  const payRow = await db.query("INSERT INTO invoice_payment (invoice_id, amount, method, reference, note, paid_at, received_by, tendered, due_date) VALUES ($1, $2, $3, $4, $5, COALESCE($6::date, CURRENT_DATE), $7, $8, $9::date) RETURNING id",
     [inv.id, amount, b.method, clean(b.reference)?.slice(0, 120) || null, clean(b.note)?.slice(0, 500) || null, paidAt, currentUserId(req), tendered, dueDate]);
+  if (chq) {
+    const cr = await db.query("INSERT INTO public.cheque (payment_id, invoice_id, cheque_no, bank_name, cheque_date, amount, drawer_name, received_at, created_by) VALUES ($1, $2, $3, $4, $5::date, $6, $7, COALESCE($8::date, CURRENT_DATE), $9) RETURNING id",
+      [payRow.rows[0].id, inv.id, chq.no, chq.bk, chq.cd, amount, chq.dr, paidAt, currentUserId(req)]);
+    await db.query("INSERT INTO public.cheque_event (cheque_id, user_id, status, note) VALUES ($1, $2, 'PENDING', 'Received with the invoice payment')", [cr.rows[0].id, currentUserId(req)]);
+  }
+  // Finance: the money received is booked on a bank / cash account (bank_account.routes.js; the chosen account, else the default one; a cheque only when it is cleared). A problem there never stops the payment.
+  try { await loadSibling(["bank_account.routes", "bank_account"]).creditPayment(db, payRow.rows[0].id, b.bankAccountId); } catch (e) { if (e.code !== "MODULE_NOT_FOUND") console.error("bank credit:", e.message); }
   await audit(db, inv.id, req, b.method === "CREDIT" ? "CREDIT" : "PAYMENT", b.method === "CREDIT" ? `On credit: Rs. ${fmtMoney(amount)}, due ${dueDate}` : `Payment: Rs. ${fmtMoney(amount)} by ${b.method}${b.reference ? ` (${clean(b.reference)})` : ""}`, { amount, method: b.method, reference: clean(b.reference) || null, dueDate });
   // the payment is saved: once the request has been answered successfully, the customer gets the SMS with the invoice link
   const ctx = { origin: req.headers.origin, proto: req.headers["x-forwarded-proto"] || req.protocol, host: req.get("host"), baseUrl: req.baseUrl };
@@ -1058,6 +1114,8 @@ async function invoiceDocHtml(db, invoiceId) {
   if (!row) return null;
   const v = await view(db, row.jobId, row.jobId ? null : invoiceId);
   if (!v) return null;
+  return require("./invoice_doc")(v, row, esc, lkr);   // the invoice on the company letterhead (invoice_doc.js + invoice_letterhead.jpg, same folder)
+  // eslint-disable-next-line no-unreachable
   const I = v.invoice, co = I.company || {}, doc = I.doc || {};
   const pays = v.payments.filter((p) => !p.voidedAt);
   const lines = v.lines.map((l, n) => `<tr><td class="n">${n + 1}</td><td>${esc(l.description)}${l.returnedQty > 0 ? `<div class="small">Returned ${l.returnedQty} of ${l.qty}</div>` : ""}</td><td class="r">${l.qty}</td><td class="r">${lkr(l.unitPrice)}</td><td class="r">${l.discAmount > 0 ? `- ${lkr(l.discAmount)}` : ""}</td><td class="r b">${lkr(l.net)}</td></tr>`).join("");
@@ -1281,8 +1339,15 @@ router.delete("/jobs/:id/payments/:pid", authenticateToken, (req, res) => withIn
   const pid = toInt(req.params.pid);
   if (!Number.isInteger(pid)) return { error: "Invalid payment" };
   { const d = await denied(req, "voidPayment", "void a payment"); if (d) return d; }
+  const chq = (await db.query("SELECT id, status FROM public.cheque WHERE payment_id = $1", [pid])).rows[0];   // a cheque that is with the bank is handled in the Cheque Register (Return)
+  if (chq && (chq.status === "DEPOSITED" || chq.status === "CLEARED")) return { error: "This cheque is already with the bank. Mark it as Returned in Finance > Cheque Register instead." };
   const r = await db.query("UPDATE invoice_payment SET voided_at = CURRENT_TIMESTAMP, voided_by = $3 WHERE id = $1 AND invoice_id = $2 AND voided_at IS NULL RETURNING amount::float AS amount, method", [pid, inv.id, currentUserId(req)]);
   if (!r.rowCount) return { error: "Payment not found" };
+  if (chq && chq.status === "PENDING") {   // the cheque in hand is cancelled together with its payment
+    await db.query("UPDATE public.cheque SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [chq.id]);
+    await db.query("INSERT INTO public.cheque_event (cheque_id, user_id, status, note) VALUES ($1, $2, 'CANCELLED', 'Payment voided on the invoice')", [chq.id, currentUserId(req)]);
+  }
+  try { await loadSibling(["bank_account.routes", "bank_account"]).voidPayment(db, pid); } catch (e) { if (e.code !== "MODULE_NOT_FOUND") console.error("bank void:", e.message); }   // Finance: the credit leaves the bank / cash account
   await audit(db, inv.id, req, "PAYMENT_VOID", `Payment voided: Rs. ${fmtMoney(r.rows[0].amount)} (${r.rows[0].method})`, r.rows[0]);
   return null;
 }));

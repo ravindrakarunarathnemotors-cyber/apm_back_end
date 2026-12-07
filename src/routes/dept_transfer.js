@@ -1,6 +1,6 @@
 // "Transfer to other departments" stage (after "Review Team Inspection Sheet"):
 //   "Transfer to other departments" Yes / No (default No). Yes -> ONE department is selected from a dropdown.
-//   Yes -> a new linked job (same customer & vehicle) is created in that department; its own process starts at the complaint stage (5).
+//   Yes -> a new linked job (same customer & vehicle) is created in that department; its own process starts at the Vehicle Evidence stage (4).
 // Mount (same prefix as the other stage routes):  app.use("/evidence", require("./routes/dept_transfer.routes"));
 // Needs create_dept_transfer.sql and express.json().
 const express = require("express");
@@ -19,7 +19,13 @@ if (!pool || !authenticateToken) throw new Error("dept_transfer: the db / auth m
 const numbering = tryLoad(["./numbering.helper", "./numbering", "../helpers/numbering.helper", "../utils/numbering"]);
 const formatNo = numbering?.formatNo || (async (_db, kind, id) => `${kind === "job" ? "JOB-" : ""}${String(id).padStart(5, "0")}`);
 
-const FIRST_DEPARTMENT_STAGE = 5;   // the new job starts at the complaint stage of its department
+// department.transfer_ends_job: when this department transfers the job (Yes), its own job ENDS at this stage - the stages after it are completed
+// automatically and the job is Completed (the Wash department). Set automatically for the departments named "Wash..." (once); change it in the department table.
+pool.query("ALTER TABLE department ADD COLUMN IF NOT EXISTS transfer_ends_job boolean")
+  .then(() => pool.query("UPDATE department SET transfer_ends_job = true WHERE transfer_ends_job IS NULL AND name ILIKE 'wash%'"))
+  .catch(() => {});
+
+const FIRST_DEPARTMENT_STAGE = 4;   // the new job starts at the common Vehicle Evidence stage (4); the department is confirmed there, then the complaint stage (5) opens
 
 const currentUserId = (req) => {
   const n = Number(req.user?.user_id ?? req.user?.id);
@@ -35,6 +41,7 @@ async function loadJob(db, jobId) {
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
             j.department_id AS "departmentId", d.name AS "departmentName",
             COALESCE(d.has_dept_transfer, false) AS "hasStage", d.dept_transfer_stage_no AS "thisStageNo",
+            COALESCE(d.transfer_ends_job, false) AS "endsOnTransfer",
             c.customer_name AS "customerName"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   return r.rows[0] || null;
@@ -71,6 +78,7 @@ router.get("/jobs/:id/dept-transfer", authenticateToken, async (req, res) => {
 // POST /jobs/:id/dept-transfer   { transfer: true|false, departmentId?, remark? }   (remark = optional note, max 1000 characters)
 //   No  -> the stage completes without a transfer.
 //   Yes -> exactly one department is selected; a linked job is created there and the stage completes.
+//        (Wash: department.transfer_ends_job = true -> the job itself also ends here: the later stages are completed and the job is COMPLETED.)
 router.post("/jobs/:id/dept-transfer", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
   if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
@@ -95,7 +103,7 @@ router.post("/jobs/:id/dept-transfer", authenticateToken, async (req, res) => {
     if (transfer) {
       const st = await state(client, job);
       if (!st.departments.some((d) => d.id === departmentId)) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Invalid department" }); }
-      // the related department's process: a new linked job for the same customer & vehicle, department selected, starting at the complaint stage
+      // the related department's process: a new linked job for the same customer & vehicle, department selected, starting at the Vehicle Evidence stage
       const seq = await client.query("SELECT nextval(pg_get_serial_sequence('job', 'id')) AS id");
       const newJobId = Number(seq.rows[0].id);
       const newJobNo = await formatNo(pool, "job", newJobId);
@@ -123,8 +131,13 @@ router.post("/jobs/:id/dept-transfer", authenticateToken, async (req, res) => {
     }
 
     await client.query("UPDATE job_dept_transfer_header SET completed_at = CURRENT_TIMESTAMP, completed_by = $2, remark = $3 WHERE job_id = $1", [jobId, uid, remark]);
-    let stageNo = job.stageNo;
-    if (job.stageNo === job.thisStageNo) {
+    let stageNo = job.stageNo, jobEnded = false;
+    if (job.stageNo === job.thisStageNo && created.length > 0 && job.endsOnTransfer) {
+      // Yes in a department whose job ends at the transfer: this stage and every stage after it are completed, the job is Completed
+      jobEnded = true;
+      await client.query(`UPDATE job_stage SET status = 'COMPLETED', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no >= $2 AND status <> 'COMPLETED'`, [jobId, job.thisStageNo, uid]);
+      await client.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'IN_PROGRESS'", [jobId]);
+    } else if (job.stageNo === job.thisStageNo) {
       const next = job.thisStageNo + 1;
       await client.query(`UPDATE job_stage SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, job.thisStageNo, uid]);
       const has = await client.query("SELECT 1 FROM job_stage_master WHERE stage_no = $1", [next]);   // the last stage has no next one
@@ -135,7 +148,7 @@ router.post("/jobs/:id/dept-transfer", authenticateToken, async (req, res) => {
       }
     }
     await client.query("COMMIT");
-    return res.json({ message: created.length ? "Transferred" : "Completed", created, currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
+    return res.json({ message: created.length ? "Transferred" : "Completed", created, currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo || jobEnded, jobEnded });
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
     console.error("dept transfer:", e.code, e.message);

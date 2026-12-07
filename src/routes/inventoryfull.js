@@ -15,7 +15,6 @@ const { addBatch, consumeBatches, clean, toInt, toQty, toMoney, currentUserId, i
 
  
 
-
 // true  = the same person may request AND approve an adjustment (fine for a small team / one admin)
 // false = a different person must approve (recommended once you have a stock manager)
 const ALLOW_SELF_APPROVAL = true;
@@ -107,9 +106,15 @@ router.get("/inventory/categories", authenticateToken, get("list categories", as
 router.post("/inventory/categories", authenticateToken, tx("add category", async (req, c) => {
   const name = clean(req.body?.name);
   if (!name || name.length > 80) throw fail(400, "Enter the category name");
+  // sub category: parentId = a MAIN category (inventory_category.parent_id; the column is created by inventory.routes.js)
+  let parentId = toInt(req.body?.parentId);
+  if (Number.isInteger(parentId)) {
+    const p = await c.query("SELECT 1 FROM inventory_category WHERE id = $1 AND parent_id IS NULL", [parentId]);
+    if (!p.rowCount) throw fail(400, "Select a main category");
+  } else parentId = null;
   await c.query(
-    `INSERT INTO inventory_category (name, kind, sort_order) VALUES ($1, 'JOB_ITEM', COALESCE((SELECT MAX(sort_order) FROM inventory_category), 0) + 1)
-     ON CONFLICT (name) DO UPDATE SET is_active = true`, [name]);
+    `INSERT INTO inventory_category (name, kind, parent_id, sort_order) VALUES ($1, 'JOB_ITEM', $2, COALESCE((SELECT MAX(sort_order) FROM inventory_category), 0) + 1)
+     ON CONFLICT (name) DO UPDATE SET is_active = true, parent_id = COALESCE(EXCLUDED.parent_id, inventory_category.parent_id)`, [name, parentId]);
   return { message: "Added" };
 }, 201));
 router.put("/inventory/categories/:id", authenticateToken, tx("update category", async (req, c) => {

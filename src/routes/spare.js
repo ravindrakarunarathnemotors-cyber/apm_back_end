@@ -366,7 +366,8 @@ router.get("/spare-parts/catalog", authenticateToken, async (req, res) => {
     const asked = parseInt(req.query.limit, 10);
     const limit = all ? 200 : Number.isInteger(asked) ? Math.min(Math.max(asked, 1), 50) : 15;   // ?limit=5 -> only the first 5
     const r = await pool.query(
-      `SELECT id, part_no AS "partNo", sku, oem_no AS "oemNo", name, brand, quality, price::float AS price, stock_qty AS "stockQty", is_active AS "isActive"
+      `SELECT id, part_no AS "partNo", sku, oem_no AS "oemNo", name, brand, quality, price::float AS price, stock_qty AS "stockQty", is_active AS "isActive",
+              image_url AS "imageUrl"
        FROM spare_part
        WHERE ($1::text IS NULL OR name ILIKE '%' || $1 || '%' OR brand ILIKE '%' || $1 || '%' OR part_no ILIKE '%' || $1 || '%'
               OR sku ILIKE '%' || $1 || '%' OR oem_no ILIKE '%' || $1 || '%' OR barcode ILIKE '%' || $1 || '%')

@@ -42,6 +42,10 @@ const drying_check= require("./routes/drying_check");
 const internal_check= require("./routes/internal_check");
 const wash_delivery= require("./routes/wash_delivery");
 const bay_station= require("./routes/bay_station");
+const bank_accounts= require("./routes/bank_account");
+const cheques= require("./routes/cheque");
+const expense= require("./routes/expense");
+const payable= require("./routes/payable");
 
 
 require('dotenv').config();
@@ -151,6 +155,10 @@ app.use("/drying_check", drying_check);
 app.use("/internal_check", internal_check); 
 app.use("/wash_delivery", wash_delivery); 
 app.use("/bay_station", bay_station); 
+app.use("/bank_accounts", bank_accounts); 
+app.use("/cheques", cheques); 
+app.use("/expense-api", expense); 
+app.use("/payables-api", payable); 
 
 
 

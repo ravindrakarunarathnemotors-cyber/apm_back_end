@@ -139,6 +139,8 @@ router.post("/jobs/:id/delivery-review/complete", authenticateToken, async (req,
         stageNo = next;
       }
     }
+    // the LAST stage of the department was completed: the job itself is completed now (it leaves the In progress lists)
+    if (job.stageNo === job.thisStageNo && stageNo === job.stageNo) await client.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'IN_PROGRESS'", [jobId]);
     await client.query("COMMIT");
     return res.json({ message: "JOB Done Confirmed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
   } catch (e) {

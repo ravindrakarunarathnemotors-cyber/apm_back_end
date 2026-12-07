@@ -95,10 +95,14 @@ router.get("/jobs/:id/complaint", authenticateToken, async (req, res) => {
     const jobRes = await pool.query(
       `SELECT j.id, j.job_no, j.reg_no, j.status, j.current_stage_no, j.department_id,
               d.name AS department_name, d.requires_initial_approval,
-              c.customer_name, c.contact_number
+              c.customer_name, c.contact_number,
+              sj.job_no AS source_job_no, sd.name AS source_department_name,
+              (SELECT h.remark FROM job_dept_transfer_header h WHERE h.job_id = j.source_job_id) AS transfer_remark
        FROM job j
        JOIN customer c        ON c.id = j.customer_id
        LEFT JOIN department d ON d.id = j.department_id
+       LEFT JOIN job sj       ON sj.id = j.source_job_id
+       LEFT JOIN department sd ON sd.id = sj.department_id
        WHERE j.id = $1`,
       [jobId]
     );
@@ -141,6 +145,44 @@ router.get("/jobs/:id/complaint", authenticateToken, async (req, res) => {
       };
     }
 
+    // a transferred job: the types of THIS department that the previous department picked in its Vehicle Job Inspection
+    // (inspection.extra_parents = [{ parent, department }], repair_types / repair items = "Parent > Child") -> shown selected and locked
+    let lockedOptionIds = [];
+    if (j.source_job_no) {
+      const [ins, items, opts] = await Promise.all([
+        pool.query("SELECT extra_parents, repair_types FROM job_inspection WHERE job_id = (SELECT source_job_id FROM job WHERE id = $1)", [jobId]),
+        pool.query("SELECT repair_type, description FROM job_repair_item WHERE job_id = (SELECT source_job_id FROM job WHERE id = $1) AND status = 'ACTIVE' AND repair_type IS NOT NULL", [jobId]),
+        pool.query(
+          `SELECT o.id, o.name, btrim(COALESCE(o.group_name, '')) AS grp FROM complaint_option o JOIN complaint_option_list l ON l.id = o.list_id
+           WHERE l.department_id = $1 AND l.is_active AND o.is_active`, [j.department_id]),
+      ]);
+      const low = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+      const extra = Array.isArray(ins.rows[0]?.extra_parents) ? ins.rows[0].extra_parents : [];
+      const parents = new Set(extra.filter((x) => low(x?.department) === low(j.department_name)).map((x) => low(x.parent)));
+      // "Parent > Child" labels (inspection repair_types + the active repair items); a repair item's description is the child name too
+      const pairs = [];
+      const addLabel = (t, desc) => {
+        const parts = String(t || "").split(">").map(low).filter(Boolean);
+        if (parts.length < 2) { if (parts.length === 1 && desc) pairs.push([parts[0], low(desc)]); return; }
+        pairs.push([parts[0], parts[parts.length - 1]]);
+        if (desc) pairs.push([parts[0], low(desc)]);
+      };
+      for (const t of ins.rows[0]?.repair_types || []) addLabel(t, null);
+      for (const r of items.rows) addLabel(r.repair_type, r.description);
+      const childPairs = pairs.filter(([p]) => parents.has(p));
+      const ids = new Set();
+      for (const o of opts.rows) {
+        if (!o.grp && parents.has(low(o.name))) ids.add(o.id);
+        if (o.grp && childPairs.some(([p, c]) => p === low(o.grp) && c === low(o.name))) ids.add(o.id);
+      }
+      // a list that allows ONE choice must not get the parent AND its child: when the child is locked, the child alone stands for the choice
+      // (the form shows the parent as selected because its child is)
+      for (const o of opts.rows) {
+        if (o.grp && ids.has(o.id)) for (const q of opts.rows) if (!q.grp && ids.has(q.id) && low(q.name) === low(o.grp)) ids.delete(q.id);
+      }
+      lockedOptionIds = [...ids];
+    }
+
     const others = await pool.query(
       `SELECT id, name FROM department
        WHERE is_active AND show_in_job_stage AND id <> $1
@@ -159,6 +201,8 @@ router.get("/jobs/:id/complaint", authenticateToken, async (req, res) => {
         contactNumber: j.contact_number,
         departmentId: j.department_id,
         departmentName: j.department_name,
+        // a job created by "Transfer to other departments": where it came from + the remark written at the transfer (null for other jobs)
+        transferredFrom: j.source_job_no ? { jobNo: j.source_job_no, departmentName: j.source_department_name, remark: j.transfer_remark || null, lockedOptionIds } : null,
       },
       config: { requiresInitialApproval: j.requires_initial_approval, lists },
       complaint,
@@ -249,9 +293,10 @@ router.post("/jobs/:id/complaint", authenticateToken, async (req, res) => {
       picked = opts.rows;
 
       const perList = {};
+      const washDept = /wash/i.test((await client.query("SELECT name FROM department WHERE id = $1", [job.department_id])).rows[0]?.name || "");   // Wash: several wash types can be selected
       for (const o of picked) {
         perList[o.list_id] = (perList[o.list_id] || 0) + 1;
-        if (o.selection === "SINGLE" && perList[o.list_id] > 1) {
+        if (o.selection === "SINGLE" && !washDept && perList[o.list_id] > 1) {
           await client.query("ROLLBACK");
           return res.status(400).json({ message: `Select only one: ${o.title}` });
         }

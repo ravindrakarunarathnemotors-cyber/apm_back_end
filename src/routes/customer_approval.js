@@ -72,12 +72,14 @@ const reached = (job) => job.status === "IN_PROGRESS" && job.hasApproval && job.
 
 // Everything this stage shows from the earlier stages
 async function context(db, jobId) {
-  const [parts, quotes, repairs, causes, wash, mk, treeRows] = await Promise.all([
+  const [parts, quotes, allQuotes, repairs, causes, wash, mk, treeRows] = await Promise.all([
     // the % chosen on a single line (null = follows the job's spare parts %); falls back to the old query when the column does not exist
     db.query(`SELECT id, name, brand, quality, qty, unit_price::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [jobId])
       .catch(() => db.query(`SELECT id, name, brand, quality, qty, unit_price::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim" FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [jobId]))
       .catch(() => ({ rows: [] })),
-    db.query(`SELECT description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 AND quoted_price IS NOT NULL ORDER BY id`, [jobId]).catch(() => ({ rows: [] })),
+    db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 AND quoted_price IS NOT NULL ORDER BY id`, [jobId]).catch(() => ({ rows: [] })),
+    // every third-party quotation, also the ones without a price yet (shown as "Pending" in the estimate; they are not in the totals)
+    db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 ORDER BY id`, [jobId]).catch(() => ({ rows: [] })),
     db.query(`SELECT description, repair_type AS "repairType", amount::float AS amount, COALESCE(qty, 1) AS qty, COALESCE(unit_price, amount / GREATEST(COALESCE(qty, 1), 1))::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id`, [jobId])
       .catch(() => db.query(`SELECT description, repair_type AS "repairType", amount::float AS amount, COALESCE(qty, 1) AS qty, COALESCE(unit_price, amount / GREATEST(COALESCE(qty, 1), 1))::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim" FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id`, [jobId]))
       .catch(() => ({ rows: [] })),
@@ -120,7 +122,7 @@ async function context(db, jobId) {
     .filter((o) => o.groupName || !parentsWithKids.has(o.name.toLowerCase()))
     .map((o) => ({ id: o.id, name: o.name, group: o.groupName, price: o.price || 0 }));
   return {
-    parts: parts.rows, quotes: quotes.rows, sparePartsValue: Math.round(sparePartsValue * 100) / 100,
+    parts: parts.rows, quotes: quotes.rows, allQuotes: allQuotes.rows, sparePartsValue: Math.round(sparePartsValue * 100) / 100,
     labour: repairs.rows, labourTotal: Math.round(labourTotal * 100) / 100,
     rootCauses: causes.rows.map((r) => r.description), washOptions, repairTree, markupPercent: mk.rows[0]?.p || 0, sparePercent: mk.rows[0]?.sp ?? (mk.rows[0]?.p || 0),
   };
@@ -151,11 +153,12 @@ function billable(saved, ctx) {
   const own = Array.isArray(saved.clientParts) ? saved.clientParts.map(Number) : [];
   const labour = ctx.labour.filter((l) => !l.warrantyClaim && (saved.decision !== "PARTIAL" || agreed.includes(scopeKey(l))));
   const parts = ctx.parts.filter((p) => !p.warrantyClaim && !(saved.partsBy === "CLIENT" && own.includes(Number(p.id))));
-  return { labour, parts };
+  const quotes = ctx.quotes.filter((q) => !(saved.partsBy === "CLIENT" && own.includes(-Number(q.id))));
+  return { labour, parts, quotes };
 }
 function totals(saved, ctx) {
-  const { labour: labourLines, parts: partLines } = billable(saved, ctx);
-  const spare = saved.includeSpareParts ? partLines.reduce((s, r) => s + r.qty * r.unitPrice, 0) + ctx.quotes.reduce((s, q) => s + q.quotedPrice, 0) : 0;
+  const { labour: labourLines, parts: partLines, quotes: quoteLines } = billable(saved, ctx);
+  const spare = saved.includeSpareParts ? partLines.reduce((s, r) => s + r.qty * r.unitPrice, 0) + quoteLines.reduce((s, q) => s + q.quotedPrice, 0) : 0;
   const labour = saved.includeLabour ? labourLines.reduce((s, r) => s + (r.amount || 0), 0) : 0;
   const manual = saved.manualItems.reduce((s, m) => s + (Number(m.amount) || 0), 0);
   const wash = saved.washItems.reduce((s, w) => s + (Number(w.price) || 0), 0);
@@ -166,7 +169,7 @@ function totals(saved, ctx) {
   const spct = Number(ctx.sparePercent ?? ctx.markupPercent) || 0;   // spare parts + quotations have their own %
   const lineAdj = (q, u, pc = pct) => Math.round((Number(q) || 0) * (Math.round((Number(u) || 0) * (100 + pc)) / 100 - (Number(u) || 0)) * 100) / 100;
   let markup = 0;
-  if (saved.includeSpareParts) markup += partLines.reduce((s, r) => s + lineAdj(r.qty, r.unitPrice, r.markupPercent ?? spct), 0) + ctx.quotes.reduce((s, q) => s + lineAdj(1, q.quotedPrice, spct), 0);
+  if (saved.includeSpareParts) markup += partLines.reduce((s, r) => s + lineAdj(r.qty, r.unitPrice, r.markupPercent ?? spct), 0) + quoteLines.reduce((s, q) => s + lineAdj(1, q.quotedPrice, spct), 0);
   if (saved.includeLabour) markup += labourLines.reduce((s, r) => s + lineAdj(r.qty || 1, r.unitPrice ?? r.amount, r.markupPercent ?? pct), 0);
   markup += saved.manualItems.reduce((s, m) => s + lineAdj(1, m.amount), 0);
   markup = Math.round(markup * 100) / 100;
@@ -226,7 +229,7 @@ router.put("/jobs/:id/customer-approval", authenticateToken, async (req, res) =>
     const files = (Array.isArray(b.clientPartsFiles) ? b.clientPartsFiles : []).slice(0, 10)
       .map((f) => ({ url: clean(f?.url)?.slice(0, 500), name: clean(f?.name)?.slice(0, 200) || "Spare part list" })).filter((f) => f.url);
     // the spare parts the customer brings (ids of this job's spare parts)
-    const partIds = new Set(ctx.parts.map((p) => p.id));
+    const partIds = new Set([...ctx.parts.map((p) => p.id), ...ctx.allQuotes.map((q) => -q.id)]);   // a third-party quotation is saved as -(its id)
     const clientParts = [...new Set((Array.isArray(b.clientParts) ? b.clientParts : []).map(Number).filter((n) => Number.isInteger(n) && partIds.has(n)))];
     const next = {
       ...g.saved, includeSpareParts: b.includeSpareParts !== false, includeLabour: b.includeLabour !== false, manualItems, washItems,
@@ -304,7 +307,11 @@ router.get("/public/client-parts/:token", async (req, res) => {
     if (r.rowCount === 0) return res.status(404).send("Report not found");
     const row = r.rows[0];
     const ids = (Array.isArray(row.client_parts) ? row.client_parts : []).map(Number).filter(Number.isInteger);
-    const parts = ids.length ? (await pool.query("SELECT name, brand, quality, qty FROM job_spare_part WHERE job_id = $1 AND id = ANY($2::int[]) ORDER BY id", [row.job_id, ids])).rows : [];
+    const partIds = ids.filter((n) => n > 0), quoteIds = ids.filter((n) => n < 0).map((n) => -n);
+    const parts = [
+      ...(partIds.length ? (await pool.query("SELECT name, brand, quality, qty FROM job_spare_part WHERE job_id = $1 AND id = ANY($2::int[]) ORDER BY id", [row.job_id, partIds])).rows : []),
+      ...(quoteIds.length ? (await pool.query("SELECT description AS name, 'Third party' AS brand, '' AS quality, 1 AS qty FROM job_spare_quote WHERE job_id = $1 AND id = ANY($2::int[]) ORDER BY id", [row.job_id, quoteIds])).rows : []),
+    ];
     const files = (Array.isArray(row.client_parts_files) ? row.client_parts_files : []).filter((f) => /^https?:\/\//i.test(f?.url || ""));
     const extra = await pool.query(
       `SELECT c.customer_name, to_char(CURRENT_DATE, 'DD Mon YYYY') AS today, d.name AS department
