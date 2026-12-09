@@ -25,6 +25,7 @@ const router = express.Router();
 
 const DDL = [
   `CREATE SEQUENCE IF NOT EXISTS public.invoice_no_seq START 1`,
+  `CREATE SEQUENCE IF NOT EXISTS public.tax_invoice_no_seq START 1`,   // TAX invoices: 26DEC_ASPT_0118 (year, month, ASPT, a running number that never resets)
   `CREATE TABLE IF NOT EXISTS public.invoice_setting (
   id              smallint PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   vat_percent     numeric(5,2) NOT NULL DEFAULT 18,
@@ -98,6 +99,9 @@ const DDL = [
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS part_id integer, ADD COLUMN IF NOT EXISTS stock_loc integer`,
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false`,   // the item was typed in by hand (repair item / spare part not from the lists)
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS disc_mode varchar(7) NOT NULL DEFAULT 'AMOUNT', ADD COLUMN IF NOT EXISTS disc_value numeric(14,2) NOT NULL DEFAULT 0`,
+  `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_buyer_tin varchar(40), ADD COLUMN IF NOT EXISTS tax_buyer_name text, ADD COLUMN IF NOT EXISTS tax_buyer_address text, ADD COLUMN IF NOT EXISTS tax_buyer_tel varchar(40), ADD COLUMN IF NOT EXISTS tax_odo varchar(30), ADD COLUMN IF NOT EXISTS tax_place text`,
+  `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_no_kept varchar(20), ADD COLUMN IF NOT EXISTS plain_no_kept varchar(20)`,   // the numbers of both series an invoice has already used: switching VAT on / off again gives the same number back (no new number every time)   // the purchaser / supply details printed on the TAX invoice
+  `CREATE TABLE IF NOT EXISTS public.customer_tax_profile (customer_id integer PRIMARY KEY, tin varchar(40), address text, updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP)`,   // the TIN and address of a customer, used again on the next tax invoice
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS cancelled_job_id integer`,      // the inspection-fee invoice of a cancelled job
   // a cancelled job keeps its record: why, the inspection fee that was charged (if any), who and when
   `CREATE TABLE IF NOT EXISTS public.job_cancellation (
@@ -237,6 +241,8 @@ const METHODS = ["CASH", "CARD", "BANK_TRANSFER", "CHEQUE", "ONLINE", "MOBILE_WA
 // Settings > Tax & invoice (app_setting group "invoice"); the old invoice_setting row is the fallback for VAT %, VAT default and the VAT reg. no
 const INV_DEFAULTS = {
   vatDefaultOn: true, vatPercent: 18, vatRegNo: "", prefix: "INV-", digits: 5, methods: METHODS, maxDiscountPercent: 100,
+  taxPattern: "{YY}{MON}_ASPT_", taxDigits: 4,   // the TAX invoice number: the pattern ({YY} {YYYY} {MON} {MM} = year / month of the invoice) + a running number of taxDigits digits
+  supplierTin: "9990000", supplierName: "A S P Trust Investment (Pvt) Ltd", supplierAddress: "No 188/1/A ,Edithland , Wilimbula , Henegama.", supplierReg: "PV 123959", supplierTel: "+94778710500",   // the supplier on the TAX invoice (Settings > Tax & invoice)
   showBank: false, bankName: "", bankAccountName: "", bankAccountNo: "", bankBranch: "", footerNote: "", terms: [],
 };
 async function invoiceSettings(db = pool) {
@@ -314,7 +320,25 @@ async function stockBack(db, { partId, qty, locationId, invoiceNo, userId }) {
   const loc = locationId || (await db.query("SELECT id FROM stock_location WHERE is_active ORDER BY id LIMIT 1")).rows[0]?.id;
   if (loc) await inv.postMovement(db, { partId, locationId: loc, type: "RETURN", qty, refNo: invoiceNo, note: "Counter sale line removed", userId });
 }
-async function nextInvoiceNo(db, cfg) {
+const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+const TOKENS = { YYYY: [4, "\\d{4}"], YY: [2, "\\d{2}"], MON: [3, "[A-Z]{3}"], MM: [2, "\\d{2}"] };
+const taxPrefix = (pattern, now = new Date()) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Colombo", year: "numeric", month: "numeric" }).formatToParts(now).map((x) => [x.type, x.value]));
+  const y = String(p.year), m = Number(p.month);
+  return String(pattern || "").replace(/\{(YYYY|YY|MON|MM)\}/g, (_, t) => ({ YYYY: y, YY: y.slice(-2), MON: MON[m - 1], MM: String(m).padStart(2, "0") }[t]));
+};
+// does this invoice number belong to the tax series of the pattern? (the digits at the end are the running number)
+const isTaxNo = (no, pattern) => {
+  const re = String(pattern || "").split(/(\{(?:YYYY|YY|MON|MM)\})/).map((x) => (TOKENS[x.slice(1, -1)] && /^\{.*\}$/.test(x) ? TOKENS[x.slice(1, -1)][1] : x.replace(/[.*+?^${}()|[\]\\\/-]/g, "\\$&"))).join("");
+  return new RegExp(`^${re}\\d+$`).test(String(no || ""));
+};
+// tax = true: the TAX invoice number: the pattern of Settings > Tax & invoice (default {YY}{MON}_ASPT_) + a running number (continuous, never reset), e.g. 26DEC_ASPT_0118
+// (the next number is set in Settings, or:  SELECT setval('tax_invoice_no_seq', 117);  makes the next tax invoice 0118)
+async function nextInvoiceNo(db, cfg, tax = false) {
+  if (tax) {
+    const digits = Math.min(8, Math.max(3, Number(cfg.taxDigits) || 4));
+    return (await db.query("SELECT $1::text || lpad(nextval('tax_invoice_no_seq')::text, $2::int, '0') AS n", [taxPrefix(cfg.taxPattern), digits])).rows[0].n;
+  }
   const prefix = String(cfg.prefix ?? "INV-").slice(0, 8), digits = Math.min(10, Math.max(3, Number(cfg.digits) || 5));
   return (await db.query("SELECT $1::text || lpad(nextval('invoice_no_seq')::text, $2::int, '0') AS n", [prefix, digits])).rows[0].n;
 }
@@ -429,8 +453,7 @@ async function createInvoice(db, jobId, userId = null, isRoot = false, pre = nul
   if (!completed) return null;
   const cfg = await invoiceSettings(pool);   // read on its own connection: a failed read must not abort the caller's transaction
   const st = { p: cfg.vatPercent, defaultOn: cfg.vatDefaultOn };
-  const prefix = String(cfg.prefix ?? "INV-").slice(0, 8), digits = Math.min(10, Math.max(3, Number(cfg.digits) || 5));
-  const no = (await db.query("SELECT $1::text || lpad(nextval('invoice_no_seq')::text, $2::int, '0') AS n", [prefix, digits])).rows[0].n;
+  const no = await nextInvoiceNo(db, cfg, Boolean(st.defaultOn));
   const ins = await db.query("INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id", [no, jobId, st.defaultOn, st.p, userId]);
   await replaceLines(db, ins.rows[0].id, "APPROVAL", lines);
   await recalc(db, ins.rows[0].id);
@@ -440,7 +463,7 @@ async function createInvoice(db, jobId, userId = null, isRoot = false, pre = nul
 async function jobInfo(db, jobId) {
   const r = await db.query(
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo", d.name AS "departmentName",
-            c.customer_name AS "customerName", c.contact_number AS "contactNumber",
+            c.customer_name AS "customerName", c.contact_number AS "contactNumber", COALESCE(j.mileage_km, (SELECT v.mileage_km FROM customer_vehicle v WHERE v.id = j.vehicle_id)) AS "mileageKm",
             (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'requires_initial_approval')::boolean, false) AND COALESCE((to_jsonb(d)->>'has_dept_transfer')::boolean, false) AND (to_jsonb(d)->>'dept_transfer_stage_no') IS NOT NULL AND (j.current_stage_no > (to_jsonb(d)->>'dept_transfer_stage_no')::int OR EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.stage_no = (to_jsonb(d)->>'dept_transfer_stage_no')::int AND ts.status = 'COMPLETED'))) OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL
               AND (j.current_stage_no > (to_jsonb(d)->>'job_end_stage_no')::int
                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS "isCompleted",
@@ -501,7 +524,13 @@ async function view(db, rootId, saleId = null) {
     footerNote: cfg.footerNote || "", terms: cfg.terms || [],
     bank: cfg.showBank && (cfg.bankName || cfg.bankAccountNo) ? { name: cfg.bankName, accountName: cfg.bankAccountName, accountNo: cfg.bankAccountNo, branch: cfg.bankBranch } : null,
   };
-  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), vatRegNo: cfg.vatRegNo || null, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent };
+  // purchaser / supply details of the TAX invoice: what was typed on the invoice, else the TIN and address saved for the customer (name, tele and odometer default to the job's on the screen / document)
+  const tdr = (await db.query(`SELECT tax_buyer_tin AS "buyerTin", tax_buyer_name AS "buyerName", tax_buyer_address AS "buyerAddress", tax_buyer_tel AS "buyerTel", tax_odo AS odo, tax_place AS place,
+      COALESCE(sale_customer_id, (SELECT customer_id FROM job WHERE id = invoice.job_id)) AS cid FROM invoice WHERE id = $1`, [inv.id]).catch(() => ({ rows: [] }))).rows[0] || {};
+  const prof = tdr.cid ? (await db.query("SELECT tin, address FROM customer_tax_profile WHERE customer_id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0] || {} : {};
+  const custAddr = tdr.cid ? (await db.query("SELECT NULLIF(btrim(address), '') AS a FROM customer WHERE id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0]?.a : null;   // the address typed at the customer registration
+  const taxDetails = { buyerTin: tdr.buyerTin ?? prof.tin ?? "", buyerName: tdr.buyerName ?? "", buyerAddress: tdr.buyerAddress ?? custAddr ?? prof.address ?? "", buyerTel: tdr.buyerTel ?? "", odo: tdr.odo ?? "", place: tdr.place ?? "" };
+  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent };
 }
  
 // GET /jobs/:id  -> the invoice of the job (created / refreshed when needed). 404 + { exists: false } before the Customer Approval is completed
@@ -709,6 +738,26 @@ async function withInvoice(req, res, fn) {
   } finally { client.release(); }
 }
  
+// PUT /jobs/:id/tax-details  { buyerTin?, buyerName?, buyerAddress?, buyerTel?, odo?, place?, remember? }
+// The purchaser / supply details printed on the TAX invoice. Allowed on a paid invoice too (a TIN is often missing at the end); not on a cancelled one.
+// remember (default true): the TIN and address are kept for the customer, so the next tax invoice of the customer has them already.
+router.put("/jobs/:id/tax-details", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv) => {
+  if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
+  { const d = await denied(req, "edit", "change the invoice details"); if (d) return d; }
+  const b = req.body || {};
+  const v = { tin: clean(b.buyerTin)?.slice(0, 40) || null, name: clean(b.buyerName)?.slice(0, 120) || null, address: clean(b.buyerAddress)?.slice(0, 250) || null,
+    tel: clean(b.buyerTel)?.slice(0, 40) || null, odo: clean(b.odo)?.slice(0, 30) || null, place: clean(b.place)?.slice(0, 150) || null };
+  await db.query("UPDATE invoice SET tax_buyer_tin = $1, tax_buyer_name = $2, tax_buyer_address = $3, tax_buyer_tel = $4, tax_odo = $5, tax_place = $6 WHERE id = $7", [v.tin, v.name, v.address, v.tel, v.odo, v.place, inv.id]);
+  if (b.remember !== false) {
+    const cid = (await db.query("SELECT COALESCE(sale_customer_id, (SELECT customer_id FROM job WHERE id = invoice.job_id)) AS cid FROM invoice WHERE id = $1", [inv.id])).rows[0]?.cid;
+    if (cid) await db.query(`INSERT INTO customer_tax_profile (customer_id, tin, address) VALUES ($1, $2, $3)
+      ON CONFLICT (customer_id) DO UPDATE SET tin = EXCLUDED.tin, address = EXCLUDED.address, updated_at = CURRENT_TIMESTAMP`, [cid, v.tin, v.address]);
+    if (cid && v.address) await db.query("UPDATE customer SET address = $1 WHERE id = $2", [v.address, cid]).catch(() => {});   // the customer's address stays in step with what is remembered here
+  }
+  await audit(db, inv.id, req, "TAXINFO", `Tax invoice details: TIN ${v.tin || "-"}${v.address ? `, ${v.address}` : ""}${v.place ? `, place ${v.place}` : ""}${v.odo ? `, odo ${v.odo}` : ""}`, v);
+  return null;
+}));
+
 // PUT /jobs/:id  { discountAmount?, taxEnabled?, taxPercent?, notes? }
 router.put("/jobs/:id", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv) => {
   if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
@@ -738,6 +787,22 @@ router.put("/jobs/:id", authenticateToken, (req, res) => withInvoice(req, res, a
   if (b.taxPercent !== undefined) { const p = money(b.taxPercent, 100); if (Number.isNaN(p)) return { error: "Invalid tax percentage" }; put("tax_percent", p); if (p !== before.tp) log.push(["VAT", `VAT percentage: ${before.tp}% -> ${p}%`, null]); }
   if (b.notes !== undefined) { const n = clean(b.notes)?.slice(0, 1000) || null; put("notes", n); if ((n || "") !== before.notes) log.push(["NOTE", "Note on the invoice changed", { from: before.notes, to: n || "" }]); }
   if (sets.length) await db.query(`UPDATE invoice SET ${sets.join(", ")} WHERE id = $1`, vals);
+  // VAT switched on / off: the invoice gets a number of the other series (a tax invoice number, or the normal INV- number)
+  if (b.taxEnabled !== undefined && (b.taxEnabled === true) !== before.te) {
+    const cur = (await db.query("SELECT invoice_no AS no FROM invoice WHERE id = $1", [inv.id])).rows[0]?.no || "";
+    const cfg2 = await invoiceSettings(pool);
+    const isTax = isTaxNo(cur, cfg2.taxPattern);
+    if ((b.taxEnabled === true) !== isTax) {
+      // keep the number being left, and take the one this invoice already had in the other series (a new number only the first time)
+      const kept = (await db.query("SELECT tax_no_kept AS t, plain_no_kept AS p FROM invoice WHERE id = $1", [inv.id])).rows[0] || {};
+      if (isTax) await db.query("UPDATE invoice SET tax_no_kept = $1 WHERE id = $2", [cur, inv.id]); else await db.query("UPDATE invoice SET plain_no_kept = $1 WHERE id = $2", [cur, inv.id]);
+      let no = b.taxEnabled === true ? kept.t : kept.p;
+      if (no) { const used = (await db.query("SELECT 1 FROM invoice WHERE invoice_no = $1 AND id <> $2", [no, inv.id])).rowCount; if (used) no = null; }
+      if (!no) no = await nextInvoiceNo(db, cfg2, b.taxEnabled === true);
+      await db.query("UPDATE invoice SET invoice_no = $1 WHERE id = $2", [no, inv.id]);
+      log.push(["NUMBER", `Invoice number: ${cur} -> ${no}`, null]);
+    }
+  }
   for (const [a, t, d] of log) await audit(db, inv.id, req, a, t, d);
   return null;
 }));
@@ -853,7 +918,7 @@ async function createSaleInvoice(client, req, b, input) {
   } else cid = null;
   if (!name) throw saleErr(400, "Enter the customer name");
   const cfg = await invoiceSettings(pool);
-  const no = await nextInvoiceNo(client, cfg);
+  const no = await nextInvoiceNo(client, cfg, Boolean(cfg.vatDefaultOn));
   const ins = await client.query(
     `INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, notes, created_by, sale_customer_id, sale_customer_name, sale_phone, sale_reg_no)
      VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
@@ -1109,7 +1174,7 @@ const lkr = (n) => `Rs. ${Number(n || 0).toLocaleString("en-LK", { minimumFracti
 // the invoice as one phone-friendly HTML document (built from the database, no script)
 async function invoiceDocHtml(db, invoiceId) {
   const row = (await db.query(
-    `SELECT i.job_id AS "jobId", COALESCE(c.customer_name, i.sale_customer_name) AS customer, COALESCE(j.reg_no, i.sale_reg_no) AS reg, j.job_no AS "jobNo" FROM invoice i
+    `SELECT i.job_id AS "jobId", COALESCE(c.customer_name, i.sale_customer_name) AS customer, COALESCE(j.reg_no, i.sale_reg_no) AS reg, j.job_no AS "jobNo", c.contact_number AS phone, COALESCE(j.mileage_km, (SELECT v.mileage_km FROM customer_vehicle v WHERE v.id = j.vehicle_id)) AS mileage FROM invoice i
        LEFT JOIN job j ON j.id = i.job_id LEFT JOIN customer c ON c.id = j.customer_id WHERE i.id = $1`, [invoiceId])).rows[0];
   if (!row) return null;
   const v = await view(db, row.jobId, row.jobId ? null : invoiceId);
@@ -1315,7 +1380,7 @@ router.post("/jobs/:id/cancel", authenticateToken, async (req, res) => {
     if (fee > 0) {
       const cfg = await invoiceSettings(pool);
       const who = (await client.query("SELECT c.id AS cid, c.customer_name AS name, c.contact_number AS phone, j.reg_no AS reg, j.job_no AS no FROM job j JOIN customer c ON c.id = j.customer_id WHERE j.id = $1", [jobId])).rows[0];
-      const no = await nextInvoiceNo(client, cfg);
+      const no = await nextInvoiceNo(client, cfg, Boolean(cfg.vatDefaultOn));
       const fi = (await client.query(
         `INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, notes, created_by, sale_customer_id, sale_customer_name, sale_phone, sale_reg_no, cancelled_job_id)
          VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,

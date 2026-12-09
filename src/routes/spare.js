@@ -75,6 +75,29 @@ const currentUserId = (req) => {
 };
 const STOCK = ["IN_STOCK", "OUT_OF_STOCK", "UNKNOWN"];
 
+// Quantities can have decimals (1.5 L of oil) for items measured in litres, kg, metres ... : job_spare_part.qty becomes a decimal number (once) and
+// the unit of the item (from the Item master) is kept on the line. Items counted in pieces (Nos, Set, Pair, Box ...) stay whole numbers.
+pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS unit varchar(20)").then(async () => {
+  const t = await pool.query("SELECT data_type FROM information_schema.columns WHERE table_name = 'job_spare_part' AND column_name = 'qty' AND table_schema = current_schema()");
+  if (t.rows[0] && t.rows[0].data_type !== "double precision" && t.rows[0].data_type !== "numeric") {
+    await pool.query("ALTER TABLE job_spare_part ALTER COLUMN qty TYPE double precision");
+    console.log("job_spare_part.qty is now a decimal number");
+  }
+  await pool.query("ALTER TABLE job_spare_part DROP CONSTRAINT IF EXISTS chk_job_spare_part_qty");
+  await pool.query("ALTER TABLE job_spare_part ADD CONSTRAINT chk_job_spare_part_qty CHECK (qty > 0)");
+}).catch((e) => console.error("job_spare_part decimal quantity setup:", e.message));
+const WHOLE_UNITS = ["nos", "no", "pcs", "pc", "piece", "pieces", "set", "sets", "pair", "pairs", "box", "boxes", "each", "unit", "units"];
+const wholeUnit = (u) => WHOLE_UNITS.includes(String(u || "").trim().toLowerCase());      // no unit (a manual line) = decimals allowed
+// a quantity: up to 2 decimals (the stock is kept with 2 decimals) for measured items, a whole number for pieces
+const toQty = (v, unit) => {
+  const n = Number(clean(v) ?? 1);
+  if (!Number.isFinite(n)) return NaN;
+  const q = Math.round(n * 100) / 100;
+  if (!(q > 0 && q <= 9999)) return NaN;
+  if (wholeUnit(unit) && !Number.isInteger(q)) return NaN;
+  return q;
+};
+
 async function loadJob(db, jobId) {
   const r = await db.query(
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
@@ -91,7 +114,7 @@ const reached = (job) => job.status === "IN_PROGRESS" && job.hasSpareParts
   && (job.stageNo >= job.spareStageNo || (job.hasJobInspection && job.stageNo === job.inspectionStageNo && job.inspectionStageNo + 1 === job.spareStageNo));
 
 pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS markup_percent numeric(6,2)").catch(() => {});   // price adjustment of THIS part (NULL = the job's spare parts adjustment)
-const ITEM_SELECT = `SELECT id, part_id AS "partId", name, brand, quality, qty, unit_price::float AS "unitPrice", price_source AS "priceSource",
+const ITEM_SELECT = `SELECT id, part_id AS "partId", name, brand, quality, qty::float AS qty, unit, (unit IS NULL OR lower(btrim(unit)) <> ALL ($WHOLE::text[])) AS "decimalQty", unit_price::float AS "unitPrice", price_source AS "priceSource",
                             stock_status AS "stockStatus", note, COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_spare_part`;
 const QUOTE_SELECT = `SELECT id, photo_url AS "photoUrl", description, status, quoted_price::float AS "quotedPrice", quoted_note AS "quotedNote", quoted_at AS "quotedAt" FROM job_spare_quote`;
 
@@ -101,7 +124,7 @@ async function options(db) {
 }
 async function listState(db, jobId) {
   const [items, quotes, head] = await Promise.all([
-    db.query(`${ITEM_SELECT} WHERE job_id = $1 AND extra_scope_id IS NULL ORDER BY id`, [jobId]),
+    db.query(`${ITEM_SELECT} WHERE job_id = $1 AND extra_scope_id IS NULL ORDER BY id`.replace("$WHOLE", "$2"), [jobId, WHOLE_UNITS]),
     db.query(`${QUOTE_SELECT} WHERE job_id = $1 AND extra_scope_id IS NULL ORDER BY id`, [jobId]),
     db.query(`SELECT no_parts_needed AS "noParts", link_token AS "linkToken", link_sent_at AS "linkSentAt", logistics_updated_at AS "logisticsUpdatedAt", completed_at AS "completedAt", updated_at AS "updatedAt" FROM job_spare_parts WHERE job_id = $1`, [jobId]),
   ]);
@@ -164,18 +187,20 @@ router.post("/jobs/:id/spare-parts/items", authenticateToken, async (req, res) =
   try {
     const g = await guard(req, res); if (!g) return;
     const b = req.body || {};
-    const qty = toInt(b.qty ?? 1) || 1;
-    if (!(qty >= 1 && qty <= 9999)) return res.status(400).json({ message: "Enter a valid quantity" });
     const uid = currentUserId(req);
     const partId = toInt(b.partId);
     if (b.partId !== undefined && b.partId !== null && b.partId !== "") {
-      const p = await pool.query("SELECT id, name, brand, quality, price::float AS price, stock_qty FROM spare_part WHERE id = $1 AND is_active", [partId]);
+      const p = await pool.query("SELECT id, name, brand, quality, price::float AS price, stock_qty, unit FROM spare_part WHERE id = $1 AND is_active", [partId]);
       if (p.rowCount === 0) return res.status(404).json({ message: "Spare part not found" });
       const x = p.rows[0];
+      const qty = toQty(b.qty ?? 1, x.unit);
+      if (Number.isNaN(qty)) return res.status(400).json({ message: wholeUnit(x.unit) ? "Enter a whole number quantity" : "Enter a valid quantity" });
       await pool.query(
-        `INSERT INTO job_spare_part (job_id, part_id, name, brand, quality, qty, unit_price, price_source, stock_status, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, 'CATALOG', $8, $9)`,
-        [g.jobId, x.id, x.name, x.brand, x.quality, qty, x.price, x.stock_qty > 0 ? "IN_STOCK" : "OUT_OF_STOCK", uid]);
+        `INSERT INTO job_spare_part (job_id, part_id, name, brand, quality, qty, unit, unit_price, price_source, stock_status, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'CATALOG', $9, $10)`,
+        [g.jobId, x.id, x.name, x.brand, x.quality, qty, x.unit || null, x.price, x.stock_qty > 0 ? "IN_STOCK" : "OUT_OF_STOCK", uid]);
     } else {
+      const qty = toQty(b.qty ?? 1, null);
+      if (Number.isNaN(qty)) return res.status(400).json({ message: "Enter a valid quantity" });
       const name = clean(b.name), price = toMoney(b.unitPrice);
       if (!name || name.length > 200) return res.status(400).json({ message: "Enter the spare part name" });
       if (Number.isNaN(price)) return res.status(400).json({ message: "Enter a valid price" });
@@ -221,11 +246,11 @@ router.put("/jobs/:id/spare-parts/items/:itemId", authenticateToken, async (req,
   try {
     const g = await guard(req, res); if (!g) return;
     const b = req.body || {};
-    const cur = await pool.query("SELECT qty, unit_price::float AS price, brand, name, (reserved_qty + issued_qty - returned_qty)::float AS held FROM job_spare_part WHERE id = $1 AND job_id = $2", [itemId, g.jobId]);
+    const cur = await pool.query("SELECT qty::float AS qty, unit, unit_price::float AS price, brand, name, (reserved_qty + issued_qty - returned_qty)::float AS held FROM job_spare_part WHERE id = $1 AND job_id = $2", [itemId, g.jobId]);
     if (cur.rowCount === 0) return res.status(404).json({ message: "Spare part not found" });
-    const qty = b.qty === undefined ? cur.rows[0].qty : toInt(b.qty);
+    const qty = b.qty === undefined ? cur.rows[0].qty : toQty(b.qty, cur.rows[0].unit);
     const price = b.unitPrice === undefined ? cur.rows[0].price : toMoney(b.unitPrice);
-    if (!(qty >= 1 && qty <= 9999)) return res.status(400).json({ message: "Enter a valid quantity" });
+    if (!(qty > 0 && qty <= 9999)) return res.status(400).json({ message: wholeUnit(cur.rows[0].unit) ? "Enter a whole number quantity (this item is counted in pieces)" : "Enter a valid quantity" });
     if (qty < cur.rows[0].held) return res.status(400).json({ message: `${cur.rows[0].held} is already reserved / issued for this part. Release or return it first.` });
     if (Number.isNaN(price)) return res.status(400).json({ message: "Enter a valid price" });
     const name = b.name === undefined ? cur.rows[0].name : clean(b.name);

@@ -30,6 +30,18 @@ const router = express.Router();
 pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS client_parts jsonb NOT NULL DEFAULT '[]'::jsonb, ADD COLUMN IF NOT EXISTS client_parts_token text")
   .catch((e) => console.error("customer approval: could not add the client_parts columns (run add_client_parts.sql):", e.code, e.message));
 
+// The estimate the customer gets by SMS is kept as a page (estimate_html) behind a long random link (estimate_token); the app page /estimate/<token> shows it
+pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS estimate_token text, ADD COLUMN IF NOT EXISTS estimate_html text")
+  .catch((e) => console.error("customer approval: could not add the estimate_token / estimate_html columns:", e.code, e.message));
+
+// the estimate document comes from the staff's browser: scripts, event handlers and javascript: links are removed before it is stored
+const cleanDoc = (h) => String(h || "").slice(0, 400000)
+  .replace(/<script[\s\S]*?<\/script\s*>/gi, "").replace(/<(iframe|object|embed|link|meta)\b[^>]*>/gi, "")
+  .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/javascript:/gi, "");
+let LETTERHEAD_BG = "";
+try { LETTERHEAD_BG = `data:image/jpeg;base64,${fs.readFileSync(path.join(__dirname, "invoice_letterhead.jpg")).toString("base64")}`; }
+catch (e) { console.error("estimate page: invoice_letterhead.jpg not found - the estimate is shown without the letterhead:", e.message); }
+
 const VIA = ["SMS", "WHATSAPP", "ERP", "PHONE_CALL", "EMAIL"];   // the window now offers SMS only; the old values stay valid for saved jobs
 const currentUserId = (req) => {
   const n = Number(req.user?.user_id ?? req.user?.id);
@@ -63,6 +75,7 @@ async function loadJob(db, jobId) {
             j.department_id AS "departmentId", d.name AS "departmentName",
             COALESCE(d.has_customer_approval, false) AS "hasApproval", d.customer_approval_stage_no AS "approvalStageNo",
             COALESCE(d.has_internal_inspection, false) AS "hasInspection", d.internal_inspection_stage_no AS "inspectionStageNo",
+            COALESCE(d.has_job_inspection, false) AS "hasJobInspection", d.job_inspection_stage_no AS "jobInspectionStageNo",
             c.customer_name AS "customerName", c.contact_number AS "contactNumber"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   return r.rows[0] || null;
@@ -185,12 +198,17 @@ router.get("/jobs/:id/customer-approval", authenticateToken, async (req, res) =>
     if (!job) return res.status(404).json({ message: "Job not found" });
     if (!job.hasApproval) return res.status(409).json({ message: `Customer Approval is not used in the ${job.departmentName || "selected"} department` });
     const [ctx, saved] = await Promise.all([context(pool, jobId), loadSaved(pool, jobId)]);
-    return res.json({ job, saved, context: ctx, totals: totals(saved, ctx), reached: reached(job), canRecord: reached(job) && !saved.completedAt });
+    return res.json({ job, saved, context: ctx, totals: totals(saved, ctx), reached: reached(job), canRecord: reached(job) && !saved.completedAt, canGoBack: canGoBack(job, saved) });
   } catch (e) {
     console.error("load customer approval:", e.code, e.message);
     return res.status(500).json({ message: "Server error" });
   }
 });
+
+// "Back to Vehicle Job Inspection": allowed only while this stage is open, the customer has not approved and the estimate has not been sent
+const canGoBack = (job, saved) => job.status === "IN_PROGRESS" && job.hasJobInspection && job.jobInspectionStageNo && job.stageNo === job.approvalStageNo
+  && Number(job.jobInspectionStageNo) < Number(job.approvalStageNo)
+  && !saved.completedAt && !saved.decision && (saved.sentVia || []).length === 0;
 
 async function guard(req, res) {
   const jobId = toInt(req.params.id);
@@ -296,6 +314,30 @@ router.post("/jobs/:id/customer-approval/send-parts-sms", authenticateToken, asy
 });
 
 // GET /public/client-parts/:token   (NO login - the long random token is the key): the spare parts report page for the customer (plain HTML, no prices)
+// GET /public/estimate-data/:token   (NO login - the long random token is the key): { html, jobNo } for the app page /estimate/<token>.
+// The estimate is put on the company letterhead (picture invoice_letterhead.jpg in this folder): the header and the bottom bar repeat on every printed page.
+router.get("/public/estimate-data/:token", async (req, res) => {
+  try {
+    const token = clean(req.params.token);
+    if (!token || !/^[a-f0-9]{16,64}$/.test(token)) return res.status(404).json({ message: "This estimate could not be found." });
+    const r = await pool.query("SELECT a.estimate_html, j.job_no FROM job_customer_approval a JOIN job j ON j.id = a.job_id WHERE a.estimate_token = $1", [token]);
+    const html = r.rows[0]?.estimate_html;
+    if (!html) return res.status(404).json({ message: "This estimate could not be found." });
+    const css = (html.match(/<style[^>]*>([\s\S]*?)<\/style>/i) || [])[1] || "";
+    const inner = ((html.match(/<div class="page">([\s\S]*)<\/div>\s*<\/div>\s*<\/body>/i) || [])[1]) || (html.match(/<body[^>]*>([\s\S]*)<\/body>/i) || [])[1] || html;
+    const bg = LETTERHEAD_BG;
+    const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+    res.set("X-Robots-Tag", "noindex");
+    res.set("Cache-Control", "private, no-store");
+    return res.json({ jobNo: r.rows[0].job_no, html: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Estimate ${esc(r.rows[0].job_no)}</title><style>${css}
+@page{size:A4;margin:0}html,body{margin:0;background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.frame{width:100%;border-collapse:collapse;table-layout:fixed}.frame>thead>tr>td,.frame>tfoot>tr>td,.frame>tbody>tr>td{border:0;padding:0;background:none}
+${bg ? `.lhb{background:url(${bg}) no-repeat;width:100%;-webkit-print-color-adjust:exact;print-color-adjust:exact}.lhh{padding-top:15.9%;background-size:100% auto;background-position:top}.lhf{padding-top:4.1%;background-size:100% auto;background-position:bottom}` : ""}
+.frame .page{display:block;min-height:0;max-width:none;margin:0;padding:8px 5%}
+</style></head><body><table class="frame">${bg ? '<thead><tr><td><div class="lhb lhh"></div></td></tr></thead><tfoot><tr><td><div class="lhb lhf"></div></td></tr></tfoot>' : ""}<tbody><tr><td><div class="page">${inner}</div></td></tr></tbody></table></body></html>` });
+  } catch (e) { console.error("public estimate:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
 router.get("/public/client-parts/:token", async (req, res) => {
   const token = clean(req.params.token);
   if (!token || !/^[a-f0-9]{16,64}$/.test(token)) return res.status(404).send("Report not found");
@@ -426,7 +468,17 @@ router.post("/jobs/:id/customer-approval/send-sms", authenticateToken, async (re
     const row = c.rows[0] || {};
     const time = clean(req.body?.time)?.slice(0, 60);
     const amount = t.total.toLocaleString("en-LK", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const text = await renderSms("estimate", { regNo: g.job.regNo, jobNo: g.job.jobNo, amount, time });
+    let text = await renderSms("estimate", { regNo: g.job.regNo, jobNo: g.job.jobNo, amount, time });
+    // the estimate document (sent by the browser) is kept behind a link and the link goes in the SMS
+    const doc = typeof req.body?.html === "string" && req.body.html.length > 200 ? cleanDoc(req.body.html) : "";
+    if (doc) {
+      const tk = await pool.query("SELECT estimate_token FROM job_customer_approval WHERE job_id = $1", [g.jobId]);
+      const token = tk.rows[0]?.estimate_token || randomBytes(24).toString("hex");
+      await pool.query("UPDATE job_customer_approval SET estimate_token = $1, estimate_html = $2 WHERE job_id = $3", [token, doc, g.jobId]);
+      const appBase = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
+      const prefix = /^\/[A-Za-z0-9_\-/]*$/.test(req.baseUrl || "") ? req.baseUrl : "";   // where this API is mounted; the page uses it to find the data
+      if (appBase) text = `${text} View the estimate: ${appBase}/estimate/${token}${prefix ? `?p=${prefix}` : ""}`;
+    }
     const trySms = async (to) => { try { return await sendSms(to, text, { kind: "estimate" }); } catch (e) { console.error("approval send sms (sms service):", e.message); return { sent: false, error: "Could not send the SMS" }; } };
     let sms = await trySms(phoneOverride || row.phone);
     if (!sms?.sent && !phoneOverride && row.main_phone && row.main_phone !== row.phone) sms = await trySms(row.main_phone);   // fall back to the main number
@@ -489,6 +541,41 @@ router.post("/jobs/:id/customer-approval/complete", authenticateToken, async (re
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
     console.error("complete customer approval:", e.code, e.message);
+    return res.status(500).json({ message: "Server error" });
+  } finally { client.release(); }
+});
+
+// POST /jobs/:id/customer-approval/back-to-inspection
+// The job goes back to the Vehicle Job Inspection so the inspection (repair items, spare parts) can be edited again. Its signature is cleared and the head mechanic signs again.
+// Only while the customer has not approved and the estimate has not been sent.
+router.post("/jobs/:id/customer-approval/back-to-inspection", authenticateToken, async (req, res) => {
+  const jobId = toInt(req.params.id);
+  if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const job = await loadJob(client, jobId);
+    if (!job) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Job not found" }); }
+    await client.query("SELECT 1 FROM job WHERE id = $1 FOR UPDATE", [jobId]);
+    const saved = await loadSaved(client, jobId);
+    if (!canGoBack(job, saved)) {
+      await client.query("ROLLBACK");
+      const why = saved.completedAt || saved.decision ? "The customer approval is already recorded." : (saved.sentVia || []).length ? "The estimate has already been sent to the customer." : "This job cannot go back from this stage.";
+      return res.status(409).json({ message: `${why} The Vehicle Job Inspection can no longer be reopened from here.` });
+    }
+    const ins = Number(job.jobInspectionStageNo), cur = Number(job.stageNo), uid = currentUserId(req);
+    // the inspection stage is open again; every stage after it (the spare parts review, this stage) waits again
+    await client.query("UPDATE job_stage SET status = 'PENDING', started_at = NULL, completed_at = NULL, completed_by = NULL WHERE job_id = $1 AND stage_no > $2 AND stage_no <= $3", [jobId, ins, cur]);
+    await client.query("UPDATE job_stage SET status = 'IN_PROGRESS', completed_at = NULL, completed_by = NULL WHERE job_id = $1 AND stage_no = $2", [jobId, ins]);
+    await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [ins, jobId]);
+    await client.query("UPDATE job_inspection SET signed_at = NULL, signed_by_name = NULL, signed_by_user = NULL, signature_image = NULL WHERE job_id = $1", [jobId]);
+    await client.query("UPDATE job_spare_parts SET completed_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE job_id = $1", [jobId]).catch(() => {});
+    await client.query("COMMIT");
+    console.log(`job ${job.jobNo}: Customer Approval -> back to the Vehicle Job Inspection (stage ${ins}) by user ${uid}`);
+    return res.json({ message: "Back in the Vehicle Job Inspection", currentStageNo: ins });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
+    console.error("customer approval back to inspection:", e.code, e.message);
     return res.status(500).json({ message: "Server error" });
   } finally { client.release(); }
 });

@@ -184,10 +184,17 @@ router.put("/terms", authenticateToken, requireAdmin, async (req, res) => {
 const PAY_METHODS = ["CASH", "CARD", "BANK_TRANSFER", "CHEQUE", "ONLINE", "MOBILE_WALLET", "CREDIT"];
 const INVOICE_DEFAULTS = {
   vatDefaultOn: true, vatPercent: 18, vatRegNo: "", prefix: "INV-", digits: 5, methods: PAY_METHODS, maxDiscountPercent: 100,
+  taxPattern: "{YY}{MON}_ASPT_", taxDigits: 4,
+  supplierTin: "9990000", supplierName: "A S P Trust Investment (Pvt) Ltd", supplierAddress: "No 188/1/A ,Edithland , Wilimbula , Henegama.", supplierReg: "PV 123959", supplierTel: "+94778710500",   // the supplier on the TAX invoice
   showBank: false, bankName: "", bankAccountName: "", bankAccountNo: "", bankBranch: "", footerNote: "", terms: [],
 };
 async function nextInvoiceNumber(db) {
   const r = await db.query("SELECT last_value::bigint AS l, is_called AS c FROM invoice_no_seq").catch(() => ({ rows: [] }));
+  if (!r.rows[0]) return null;
+  return Number(r.rows[0].l) + (r.rows[0].c ? 1 : 0);
+}
+async function nextTaxNumber(db) {
+  const r = await db.query("SELECT last_value::bigint AS l, is_called AS c FROM tax_invoice_no_seq").catch(() => ({ rows: [] }));
   if (!r.rows[0]) return null;
   return Number(r.rows[0].l) + (r.rows[0].c ? 1 : 0);
 }
@@ -197,7 +204,7 @@ async function getInvoiceSettings(db) {
   const old = (await db.query("SELECT vat_percent::float AS p, vat_default_on AS d, vat_reg_no AS r FROM invoice_setting WHERE id = 1").catch(() => ({ rows: [] }))).rows[0];
   if (old) { out.vatPercent = old.p; out.vatDefaultOn = old.d; out.vatRegNo = old.r || ""; }
   for (const k of Object.keys(INVOICE_DEFAULTS)) if (k in saved) out[k] = saved[k];
-  return { ...out, nextNumber: await nextInvoiceNumber(db) };
+  return { ...out, nextNumber: await nextInvoiceNumber(db), nextTaxNumber: await nextTaxNumber(db) };
 }
 function validateInvoice(b = {}) {
   const pct = Number(b.vatPercent), maxD = Number(b.maxDiscountPercent), digits = Number(b.digits);
@@ -209,11 +216,18 @@ function validateInvoice(b = {}) {
   const methods = (Array.isArray(b.methods) ? b.methods : []).filter((m, i, a) => PAY_METHODS.includes(m) && a.indexOf(m) === i);
   if (!methods.length) return { error: "Keep at least one payment method" };
   const showBank = b.showBank === true;
+  // the tax invoice number: pattern + running number (the invoice number column holds 20 characters)
+  const taxPattern = str(b.taxPattern, 30), taxDigits = Number(b.taxDigits);
+  if (!/^(?:[A-Za-z0-9\-\/_]|\{(?:YYYY|YY|MON|MM)\})*$/.test(taxPattern)) return { error: "The tax invoice format can have letters, numbers, - / _ and {YY} {YYYY} {MON} {MM} only" };
+  if (!Number.isInteger(taxDigits) || taxDigits < 3 || taxDigits > 8) return { error: "Tax invoice number length must be between 3 and 8" };
+  if (taxPattern.replace(/\{(YYYY|YY|MON|MM)\}/g, (_, t) => "x".repeat({ YYYY: 4, YY: 2, MON: 3, MM: 2 }[t])).length + taxDigits > 20) return { error: "The tax invoice number is too long (20 characters at most). Shorten the format or the number length" };
   const v = {
     vatDefaultOn: b.vatDefaultOn === true, vatPercent: Math.round(pct * 100) / 100, vatRegNo: str(b.vatRegNo, 60), prefix, digits, methods,
     maxDiscountPercent: Math.round(maxD * 100) / 100, showBank,
     bankName: str(b.bankName, 80), bankAccountName: str(b.bankAccountName, 80), bankAccountNo: str(b.bankAccountNo, 40), bankBranch: str(b.bankBranch, 80),
     footerNote: str(b.footerNote, 300), terms: cleanTerms(b.terms),
+    taxPattern, taxDigits,
+    supplierTin: str(b.supplierTin, 40), supplierName: str(b.supplierName, 120), supplierAddress: str(b.supplierAddress, 200), supplierReg: str(b.supplierReg, 40), supplierTel: str(b.supplierTel, 40),   // the supplier on the TAX invoice
   };
   if (showBank && !v.bankName && !v.bankAccountNo) return { error: "Enter the bank name or the account number, or switch the bank details off" };
   return { value: v };
@@ -251,6 +265,15 @@ router.put("/invoice", authenticateToken, requireAdmin, async (req, res) => {
         if (want < cur.nextNumber) { await client.query("ROLLBACK"); return res.status(400).json({ message: `The next number cannot go back. It must be ${cur.nextNumber} or more` }); }
         await client.query("SELECT setval('invoice_no_seq', $1, false)", [want]);
         await client.query("INSERT INTO app_setting_log (group_key, key, old_value, new_value, changed_by) VALUES ('invoice', 'nextNumber', $1::jsonb, $2::jsonb, $3)", [JSON.stringify(cur.nextNumber), JSON.stringify(want), uid]);
+      }
+    }
+    if (req.body?.nextTaxNumber !== undefined && req.body.nextTaxNumber !== null && req.body.nextTaxNumber !== "") {
+      const want = Number(req.body.nextTaxNumber), curTax = await nextTaxNumber(client);
+      if (!Number.isInteger(want) || want < 1 || want > 99999999) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Invalid next tax invoice number" }); }
+      if (curTax !== null && want !== curTax) {
+        if (want < curTax) { await client.query("ROLLBACK"); return res.status(400).json({ message: `The next tax invoice number cannot go back. It must be ${curTax} or more` }); }
+        await client.query("SELECT setval('tax_invoice_no_seq', $1, false)", [want]);
+        await client.query("INSERT INTO app_setting_log (group_key, key, old_value, new_value, changed_by) VALUES ('invoice', 'nextTaxNumber', $1::jsonb, $2::jsonb, $3)", [JSON.stringify(curTax), JSON.stringify(want), uid]);
       }
     }
     await client.query("COMMIT");
@@ -465,4 +488,3 @@ module.exports = router;
 module.exports.getCompany = getCompany;
 module.exports.getTerms = getTerms;
 module.exports.getInvoiceSettings = getInvoiceSettings;
- 

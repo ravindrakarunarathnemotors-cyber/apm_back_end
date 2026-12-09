@@ -28,6 +28,8 @@ const router = express.Router();
 let bayColReady = null;
 const ensureBayCol = () => (bayColReady ||= pool.query("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS bay_id INTEGER").catch((e) => { bayColReady = null; throw e; }));
 ensureBayCol().catch((e) => console.error("admin_user.bay_id:", e.message));
+// the customer's address (customer registration / edit; printed on the tax invoice)
+pool.query("ALTER TABLE customer ADD COLUMN IF NOT EXISTS address text").catch((e) => console.error("customer.address:", e.message));
 // undefined = not sent; "" / null = no bay; a number = that bay (must exist). Returns { skip } | { bayId } | { error }
 async function readBay(v) {
   if (v === undefined) return { skip: true };
@@ -657,6 +659,8 @@ router.post("/customers", authenticateToken, async (req, res) => {
       customer = ins.rows[0];
     }
  
+    await client.query("UPDATE customer SET address = $1 WHERE id = $2", [clean(b.address), customer.id]);
+
     // 3) Vehicles (same customer + same reg no -> updated instead of duplicated)
     const vehicles = [];
     for (const v of b.vehicles) {
@@ -761,7 +765,7 @@ router.get("/customers/:id/edit", authenticateToken, async (req, res) => {
   try {
     const c = await pool.query(
       `SELECT c.id, c.erp_customer_id AS "customerId", c.customer_name AS "customerName", COALESCE(c.nic_passport_no, '') AS nic, COALESCE(c.company_name, '') AS "companyName",
-              c.contact_number AS "contactNumber", COALESCE(c.alt_contact_number, '') AS "altContactNumber", COALESCE(c.email, '') AS email,
+              c.contact_number AS "contactNumber", COALESCE(c.alt_contact_number, '') AS "altContactNumber", COALESCE(c.email, '') AS email, COALESCE(c.address, '') AS address,
               COALESCE(c.profession, '') AS profession, COALESCE(c.birth_date::text, '') AS "birthDate", COALESCE(c.customer_group_id::text, '') AS "groupId",
               COALESCE(c.source_id::text, '') AS "sourceId", COALESCE(rb.referral_code, '') AS "referredByCode",
               COALESCE(c.customer_category_id::text, '') AS "categoryId", c.category_hr_approval_status AS "categoryApprovalStatus", COALESCE(c.category_hr_remarks, '') AS "hrRemarks",
@@ -833,12 +837,12 @@ router.put("/customers/:id", authenticateToken, async (req, res) => {
     }
     await client.query(
       `UPDATE customer SET customer_name = $2, nic_passport_no = $3, company_name = $4, contact_number = $5, alt_contact_number = $6,
-              email = $7, profession = $8, birth_date = $9, customer_group_id = $10, source_id = $11, referred_by_customer_id = $12,
+              email = $7, profession = $8, birth_date = $9, customer_group_id = $10, source_id = $11, referred_by_customer_id = $12, address = $17,
               customer_category_id = $13, category_hr_approval_status = $14, category_hr_remarks = CASE WHEN $15::boolean THEN $16 ELSE category_hr_remarks END,
               updated_at = CURRENT_TIMESTAMP
         WHERE id = $1`,
       [id, clean(b.customerName), clean(b.nic), clean(b.companyName), String(b.contactNumber).trim(), clean(b.altContactNumber), clean(b.email), clean(b.profession), clean(b.birthDate),
-       groupId, sourceId, referredById, catId, status, setRemarks, remarks]);
+       groupId, sourceId, referredById, catId, status, setRemarks, remarks, clean(b.address)]);
     await client.query("COMMIT");
     return res.json({ message: "Customer updated" });
   } catch (error) {
@@ -935,6 +939,7 @@ router.get("/customers/search", authenticateToken, async (req, res) => {
          c.contact_number                   AS "contactNumber",
          COALESCE(c.alt_contact_number, '') AS "altContactNumber",
          COALESCE(c.email, '')              AS "email",
+         COALESCE(c.address, '')            AS "address",
          COALESCE(c.profession, '')         AS "profession",
          COALESCE(c.birth_date::text, '')   AS "birthDate",
          COALESCE(c.source_id::text, '')    AS "sourceId",
