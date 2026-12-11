@@ -28,6 +28,12 @@ const router = express.Router();
 let bayColReady = null;
 const ensureBayCol = () => (bayColReady ||= pool.query("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS bay_id INTEGER").catch((e) => { bayColReady = null; throw e; }));
 ensureBayCol().catch((e) => console.error("admin_user.bay_id:", e.message));
+// a user account made for an HR employee: admin_user.employee_id (one account per employee)
+let empColReady = null;
+const ensureEmployeeCol = () => (empColReady ||= pool.query("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS employee_id INTEGER")
+  .then(() => pool.query("CREATE UNIQUE INDEX IF NOT EXISTS admin_user_employee_id_uq ON admin_user (employee_id) WHERE employee_id IS NOT NULL"))
+  .catch((e) => { empColReady = null; throw e; }));
+ensureEmployeeCol().catch((e) => console.error("admin_user.employee_id:", e.message));
 // the customer's address (customer registration / edit; printed on the tax invoice)
 pool.query("ALTER TABLE customer ADD COLUMN IF NOT EXISTS address text").catch((e) => console.error("customer.address:", e.message));
 // undefined = not sent; "" / null = no bay; a number = that bay (must exist). Returns { skip } | { bayId } | { error }
@@ -122,18 +128,46 @@ router.post("/adduser", authenticateToken, act(async (req, res, actor) => {
   await ensureBayCol();
   const bay = await readBay(b.bayId);
   if (bay.error) return res.status(400).json({ message: bay.error });
+
+  // optional: the account is made for an existing HR employee (one account per employee, an employee of the user's own branch for a branch user)
+  await ensureEmployeeCol();
+  let employeeId = null;
+  if (b.employeeId !== undefined && b.employeeId !== null && String(b.employeeId).trim() !== "") {
+    employeeId = uToInt(b.employeeId);
+    if (!Number.isInteger(employeeId)) return res.status(400).json({ message: "Invalid employee" });
+    const emp = (await pool.query("SELECT id, status, branch_id FROM employee WHERE id = $1", [employeeId])).rows[0];
+    if (!emp) return res.status(400).json({ message: "Employee not found" });
+    if (emp.status === "Resigned") return res.status(400).json({ message: "This employee has resigned" });
+    if (!actor.isAdmin && Number(emp.branch_id) !== Number(actor.branchId)) return res.status(403).json({ message: "You can only create accounts for employees of your own branch" });
+    if ((await pool.query("SELECT 1 FROM admin_user WHERE employee_id = $1", [employeeId])).rowCount) return res.status(409).json({ message: "This employee already has a user account" });
+  }
  
   if ((await pool.query("SELECT 1 FROM admin_user WHERE lower(username) = lower($1)", [username])).rowCount) return res.status(409).json({ message: "Username already exists" });
   if ((await pool.query("SELECT 1 FROM admin_user WHERE nic = $1", [nicClean])).rowCount) return res.status(409).json({ message: "NIC already exists" });
  
   const hashedPassword = await bcrypt.hash(password, 10);
   const result = await pool.query(
-    `INSERT INTO admin_user (first_name, last_name, username, email, mobile, password, role_id, status, nic, branch_id, bay_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'Active', $8, $9, $10)
+    `INSERT INTO admin_user (first_name, last_name, username, email, mobile, password, role_id, status, nic, branch_id, bay_id, employee_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'Active', $8, $9, $10, $11)
      RETURNING id, first_name, last_name, username, email, mobile, role_id, status, nic, branch_id, bay_id`,
-    [firstName, lastName, username, email, mobileNew.formatted, hashedPassword, roleId, nicClean, branchId, bay.bayId ?? null]);
-  await audit("User Management", `Added user ${username} (role ${roleId}, branch ${branchId}${bay.bayId ? `, bay ${bay.bayId}` : ""})`, actor.id);
-  res.status(201).json({ message: "User added successfully", user: result.rows[0] });
+    [firstName, lastName, username, email, mobileNew.formatted, hashedPassword, roleId, nicClean, branchId, bay.bayId ?? null, employeeId]);
+  await audit("User Management", `Added user ${username} (role ${roleId}, branch ${branchId}${bay.bayId ? `, bay ${bay.bayId}` : ""}${employeeId ? `, employee ${employeeId}` : ""})`, actor.id);
+  // the login details go to the new user by SMS (username, the password typed here, the login page); the SMS asks the user to change the password at the first login (not enforced by the system)
+  let sms = { sent: false, skipped: true };
+  if (b.sendSms !== false) {
+    try {
+      if (!welcomeSms?.sendSms) sms = { sent: false, error: "The SMS service was not found" };
+      else {
+        welcomeSms.setPool?.(pool);
+        const company = (await welcomeSms.getSmsSettings?.().catch(() => null))?.companyName || "KARUNARATHNE AUTO ZONE";
+        const base = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
+        const text = `Dear ${firstName}, your ${company} ERP account is ready.${base ? ` Login: ${base}/auth/login` : ""} Username: ${username} Password: ${password} Please change the password when you log in for the first time.`;
+        const out = await welcomeSms.sendSms(mobileNew.formatted, text, { kind: "newUser" });
+        sms = { sent: !!out?.sent, to: out?.to, error: out?.sent ? undefined : (out?.error || "The SMS was not sent") };
+      }
+    } catch (e) { console.error("new user sms:", e.message); sms = { sent: false, error: "Could not send the SMS" }; }
+  }
+  res.status(201).json({ message: "User added successfully", user: result.rows[0], sms });
 }));
  
 router.post("/edit-user", authenticateToken, act(async (req, res, actor) => {

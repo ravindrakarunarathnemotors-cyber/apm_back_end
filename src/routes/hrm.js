@@ -147,6 +147,29 @@ router.get("/employees", authenticateToken, async (req, res) => {
   }
 });
 
+/* ------------- GET /hrm/employees-for-user (Add New User > "Employee" dropdown) -------------
+   The working employees that have no user account yet (admin_user.employee_id). A branch user sees only his / her own branch. */
+router.get("/employees-for-user", authenticateToken, async (req, res) => {
+  try {
+    await pool.query("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS employee_id INTEGER");
+    const me = await loadMe(pool, currentUserId(req));
+    const r = await pool.query(
+      `SELECT e.id, e.employee_no AS "employeeNo", e.salutation, e.full_name AS "fullName", e.email, e.nic, e.mobile,
+              e.branch_id AS "branchId", e.role_id AS "roleId", dp.name AS department, dg.name AS designation
+       FROM employee e
+       LEFT JOIN department dp ON dp.id = e.department_id
+       LEFT JOIN designation dg ON dg.id = e.designation_id
+       WHERE e.status <> 'Resigned'
+         AND NOT EXISTS (SELECT 1 FROM admin_user u WHERE u.employee_id = e.id)
+         AND ($1::boolean OR e.branch_id = $2)
+       ORDER BY e.full_name`, [me.isAdmin, me.branchId]);
+    return res.json(r.rows);
+  } catch (error) {
+    console.error("Error loading employees for a user account:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
 /* ------------- validation shared by Add (POST) and Edit (PUT) ------------- */
 // Returns { error } or { v } (cleaned values)
 function readEmployee(b) {

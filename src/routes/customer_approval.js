@@ -29,6 +29,9 @@ const router = express.Router();
 // Adds the columns of the "customer brings the spare parts" report by itself (so no SQL file has to be run by hand)
 pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS client_parts jsonb NOT NULL DEFAULT '[]'::jsonb, ADD COLUMN IF NOT EXISTS client_parts_token text")
   .catch((e) => console.error("customer approval: could not add the client_parts columns (run add_client_parts.sql):", e.code, e.message));
+// the spare parts marked "Not used" (same id numbers as client_parts): not charged, not ordered from Inventory
+pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS unused_parts jsonb NOT NULL DEFAULT '[]'::jsonb")
+  .catch((e) => console.error("customer approval: could not add unused_parts:", e.code, e.message));
 
 // The estimate the customer gets by SMS is kept as a page (estimate_html) behind a long random link (estimate_token); the app page /estimate/<token> shows it
 pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS estimate_token text, ADD COLUMN IF NOT EXISTS estimate_html text")
@@ -143,7 +146,7 @@ async function context(db, jobId) {
 
 const EMPTY = {
   estHours: null, estDays: null, includeSpareParts: true, includeLabour: true, manualItems: [], washItems: [], estimatedTotal: 0,
-  sentVia: [], decision: null, agreedScope: [], extraNote: "", partsBy: null, clientPartsFiles: [], clientParts: [], clientListSentAt: null,
+  sentVia: [], decision: null, agreedScope: [], extraNote: "", partsBy: null, clientPartsFiles: [], clientParts: [], unusedParts: [], clientListSentAt: null,
   repairRequestSentAt: null, thirdPartyRequest: false, thirdPartyNote: "", thirdPartySentAt: null, completedAt: null,
 };
 async function loadSaved(db, jobId) {
@@ -151,7 +154,7 @@ async function loadSaved(db, jobId) {
     `SELECT est_hours::float AS "estHours", est_days::float AS "estDays", include_spare_parts AS "includeSpareParts", include_labour AS "includeLabour",
             manual_items AS "manualItems", wash_items AS "washItems", estimated_total::float AS "estimatedTotal", sent_via AS "sentVia",
             decision, agreed_scope AS "agreedScope", COALESCE(extra_note, '') AS "extraNote", parts_by AS "partsBy",
-            client_parts_files AS "clientPartsFiles", COALESCE(client_parts, '[]'::jsonb) AS "clientParts", client_list_sent_at AS "clientListSentAt",
+            client_parts_files AS "clientPartsFiles", COALESCE(client_parts, '[]'::jsonb) AS "clientParts", COALESCE(unused_parts, '[]'::jsonb) AS "unusedParts", client_list_sent_at AS "clientListSentAt",
             repair_request_sent_at AS "repairRequestSentAt", third_party_request AS "thirdPartyRequest", COALESCE(third_party_note, '') AS "thirdPartyNote",
             third_party_sent_at AS "thirdPartySentAt", completed_at AS "completedAt"
      FROM job_customer_approval WHERE job_id = $1`, [jobId]);
@@ -163,7 +166,8 @@ async function loadSaved(db, jobId) {
 const scopeKey = (l) => l.repairType || l.description;
 function billable(saved, ctx) {
   const agreed = Array.isArray(saved.agreedScope) ? saved.agreedScope : [];
-  const own = Array.isArray(saved.clientParts) ? saved.clientParts.map(Number) : [];
+  // the spare parts the customer brings and the ones marked "Not used" are not charged
+  const own = [...(Array.isArray(saved.clientParts) ? saved.clientParts : []), ...(Array.isArray(saved.unusedParts) ? saved.unusedParts : [])].map(Number);
   const labour = ctx.labour.filter((l) => !l.warrantyClaim && (saved.decision !== "PARTIAL" || agreed.includes(scopeKey(l))));
   const parts = ctx.parts.filter((p) => !p.warrantyClaim && !(saved.partsBy === "CLIENT" && own.includes(Number(p.id))));
   const quotes = ctx.quotes.filter((q) => !(saved.partsBy === "CLIENT" && own.includes(-Number(q.id))));
@@ -249,26 +253,27 @@ router.put("/jobs/:id/customer-approval", authenticateToken, async (req, res) =>
     // the spare parts the customer brings (ids of this job's spare parts)
     const partIds = new Set([...ctx.parts.map((p) => p.id), ...ctx.allQuotes.map((q) => -q.id)]);   // a third-party quotation is saved as -(its id)
     const clientParts = [...new Set((Array.isArray(b.clientParts) ? b.clientParts : []).map(Number).filter((n) => Number.isInteger(n) && partIds.has(n)))];
+    const unusedParts = [...new Set((Array.isArray(b.unusedParts) ? b.unusedParts : []).map(Number).filter((n) => Number.isInteger(n) && partIds.has(n) && !clientParts.includes(n)))];
     const next = {
-      ...g.saved, includeSpareParts: b.includeSpareParts !== false, includeLabour: b.includeLabour !== false, manualItems, washItems,
+      ...g.saved, includeSpareParts: b.includeSpareParts !== false, unusedParts, includeLabour: b.includeLabour !== false, manualItems, washItems,
       decision, agreedScope: decision === "PARTIAL" ? lines(b.agreedScope) : [], partsBy, clientParts,
     };
     const t = totals(next, ctx);
     await pool.query(
       `INSERT INTO job_customer_approval
          (job_id, est_hours, est_days, include_spare_parts, include_labour, manual_items, wash_items, estimated_total, sent_via,
-          decision, agreed_scope, extra_note, parts_by, client_parts_files, third_party_request, third_party_note, saved_by, client_parts)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18::jsonb)
+          decision, agreed_scope, extra_note, parts_by, client_parts_files, third_party_request, third_party_note, saved_by, client_parts, unused_parts)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18::jsonb,$19::jsonb)
        ON CONFLICT (job_id) DO UPDATE SET
          est_hours = EXCLUDED.est_hours, est_days = EXCLUDED.est_days, include_spare_parts = EXCLUDED.include_spare_parts,
          include_labour = EXCLUDED.include_labour, manual_items = EXCLUDED.manual_items, wash_items = EXCLUDED.wash_items,
          estimated_total = EXCLUDED.estimated_total, sent_via = EXCLUDED.sent_via, decision = EXCLUDED.decision,
          agreed_scope = EXCLUDED.agreed_scope, extra_note = EXCLUDED.extra_note, parts_by = EXCLUDED.parts_by,
          client_parts_files = EXCLUDED.client_parts_files, third_party_request = EXCLUDED.third_party_request,
-         third_party_note = EXCLUDED.third_party_note, saved_by = EXCLUDED.saved_by, client_parts = EXCLUDED.client_parts, updated_at = CURRENT_TIMESTAMP`,
+         third_party_note = EXCLUDED.third_party_note, saved_by = EXCLUDED.saved_by, client_parts = EXCLUDED.client_parts, unused_parts = EXCLUDED.unused_parts, updated_at = CURRENT_TIMESTAMP`,
       [g.jobId, estHours, estDays, next.includeSpareParts, next.includeLabour, JSON.stringify(manualItems), JSON.stringify(washItems), t.total, sentVia,
        decision, decision === "PARTIAL" ? lines(b.agreedScope) : [], clean(b.extraNote)?.slice(0, 1000) || null, partsBy, JSON.stringify(files),
-       b.thirdPartyRequest === true, clean(b.thirdPartyNote)?.slice(0, 500) || null, currentUserId(req), JSON.stringify(clientParts)]);
+       b.thirdPartyRequest === true, clean(b.thirdPartyNote)?.slice(0, 500) || null, currentUserId(req), JSON.stringify(clientParts), JSON.stringify(unusedParts)]);
     const saved = await loadSaved(pool, g.jobId);
     return res.json({ saved, totals: totals(saved, ctx) });
   } catch (e) {
@@ -301,8 +306,12 @@ router.post("/jobs/:id/customer-approval/send-parts-sms", authenticateToken, asy
     const cur = await pool.query("SELECT client_parts_token FROM job_customer_approval WHERE job_id = $1", [g.jobId]);
     const token = cur.rows[0]?.client_parts_token || randomBytes(24).toString("hex");
     await pool.query("UPDATE job_customer_approval SET client_parts_token = $1, client_list_sent_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE job_id = $2", [token, g.jobId]);
+    // the link opens a page of the WEBSITE (PUBLIC_APP_URL, e.g. https://erp.example.lk/parts-report/<token>), not the backend address. Without PUBLIC_APP_URL the old backend link is used.
+    const appBase = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
+    const prefix = /^\/[A-Za-z0-9_\-/]*$/.test(req.baseUrl || "") ? req.baseUrl : "";   // where this API is mounted; the page uses it to find the data
     const base = String(process.env.PUBLIC_API_URL || `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
-    const text = await renderSms("partsList", { regNo: g.job.regNo, jobNo: g.job.jobNo, link: `${base}/evidence/public/client-parts/${token}` });
+    const link = appBase ? `${appBase}/parts-report/${token}${prefix ? `?p=${prefix}` : ""}` : `${base}/evidence/public/client-parts/${token}`;
+    const text = await renderSms("partsList", { regNo: g.job.regNo, jobNo: g.job.jobNo, link });
     const c = await pool.query(
       `SELECT COALESCE(NULLIF(c.alt_contact_number, ''), c.contact_number) AS phone, c.contact_number AS main_phone
        FROM job j JOIN customer c ON c.id = j.customer_id WHERE j.id = $1`, [g.jobId]);
@@ -338,7 +347,8 @@ ${bg ? `.lhb{background:url(${bg}) no-repeat;width:100%;-webkit-print-color-adju
   } catch (e) { console.error("public estimate:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
-router.get("/public/client-parts/:token", async (req, res) => {
+// /public/client-parts-data/:token gives the same page as JSON { jobNo, html } for the website page /parts-report/<token>
+router.get(["/public/client-parts/:token", "/public/client-parts-data/:token"], async (req, res) => {
   const token = clean(req.params.token);
   if (!token || !/^[a-f0-9]{16,64}$/.test(token)) return res.status(404).send("Report not found");
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -364,7 +374,7 @@ router.get("/public/client-parts/:token", async (req, res) => {
     const totalQty = parts.reduce((t, p) => t + (Number(p.qty) || 0), 0);
     res.set("Content-Type", "text/html; charset=utf-8");
     res.set("X-Robots-Tag", "noindex");
-    return res.send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Spare parts report ${esc(row.job_no)}</title>
+    const page = (`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Spare parts report ${esc(row.job_no)}</title>
 <style>
 :root{--brand:#8f0b0b;--brand-d:#5e0404;--gold:#a8864f;--ink:#1c1917;--muted:#78716c;--line:#e7e2dc;--soft:#f6f4f1}
 *{box-sizing:border-box}body{font-family:"Segoe UI",Helvetica,Arial,sans-serif;color:var(--ink);margin:0;background:#e9e6e1;font-size:14px;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
@@ -410,6 +420,8 @@ td{padding:8px;border-bottom:1px solid var(--line)}tr:nth-child(even) td{backgro
   <div class="sign"><div>Prepared by</div><div>Customer</div></div>
   <div class="foot">KARUNARATHNE AUTO ZONE · Thank you for choosing us</div>
 </div></body></html>`);
+    if (req.path.includes("client-parts-data")) return res.json({ jobNo: row.job_no, html: page });
+    return res.send(page);
   } catch (e) { console.error("public client parts:", e.code, e.message); return res.status(500).send("Server error"); }
 });
 
@@ -447,6 +459,22 @@ router.post("/jobs/:id/customer-approval/logistics", authenticateToken, async (r
   } catch (e) { console.error("approval logistics:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
+// after the approval is completed: PUSH to the Inventory users (the same notification the Job Inspection sends) when there are spare parts / quotation requests that we have to supply
+async function notifyInventoryAfterApproval(jobId, s, userId) {
+  let notify = null;
+  for (const n of ["spare_parts.routes", "spare_parts", "sparePartsRoutes"]) {
+    try { notify = require(`./${n}`).notifyInventory; break; } catch (e) { if (e.code !== "MODULE_NOT_FOUND" || !String(e.message).includes(`./${n}`)) throw e; }
+  }
+  if (typeof notify !== "function") { console.error("approval inventory notification: spare_parts.routes.js (notifyInventory) was not found"); return; }
+  const ctx = await context(pool, jobId);
+  const skip = new Set(s.partsBy === "CLIENT" ? [...(s.clientParts || []), ...(s.unusedParts || [])].map(Number) : []);
+  const nParts = ctx.parts.filter((p) => !p.warrantyClaim && !skip.has(Number(p.id))).length;
+  const nQuotes = ctx.allQuotes.filter((q) => q.quotedPrice == null && !skip.has(-Number(q.id))).length;
+  if (nParts + nQuotes === 0) return;
+  const j = (await pool.query("SELECT j.id, j.job_no AS \"jobNo\", j.reg_no AS \"regNo\", d.name AS \"departmentName\" FROM job j LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1", [jobId])).rows[0];
+  if (j) await notify(j, nParts, nQuotes, userId);
+}
+
 // POST /jobs/:id/customer-approval/complete -> the stage is finished, the job moves on
 // POST /jobs/:id/customer-approval/send-sms   { includeSpareParts, includeLabour, time?, phone? }
 // SMSes the estimate (total, with the price adjustment, warranty claims not charged) to the customer: the WhatsApp / alternative number first, then the main mobile.
@@ -459,7 +487,7 @@ router.post("/jobs/:id/customer-approval/send-sms", authenticateToken, async (re
     const ctx = await context(pool, g.jobId);
     // full = the estimate sent BEFORE the customer confirmation: every repair and spare part, no agreement applied yet
     const full = req.body?.full === true;
-    const base = full ? { ...g.saved, decision: null, agreedScope: [], partsBy: null, clientParts: [] } : g.saved;
+    const base = full ? { ...g.saved, decision: null, agreedScope: [], partsBy: null, clientParts: [], unusedParts: [] } : g.saved;
     const t = totals({ ...base, includeSpareParts: req.body?.includeSpareParts !== false, includeLabour: req.body?.includeLabour !== false, manualItems: [], washItems: [] }, ctx);
     if (!(t.total > 0)) return res.status(400).json({ message: "The estimate total is Rs. 0.00, nothing to send" });
     const c = await pool.query(
@@ -537,6 +565,8 @@ router.post("/jobs/:id/customer-approval/complete", authenticateToken, async (re
       for (const n of ["invoice.routes", "invoice"]) { try { inv = require(`./${n}`); break; } catch (e) { if (e.code !== "MODULE_NOT_FOUND" || !String(e.message).includes(`./${n}`)) throw e; } }
       if (inv) await inv.createInvoice(pool, jobId, currentUserId(req));
     } catch (e) { console.error("create invoice:", e.code, e.message); }
+    // Inventory gets a notification for the spare parts WE provide (not the ones the customer brings, not the "Not used" ones)
+    notifyInventoryAfterApproval(jobId, s, currentUserId(req)).catch((e) => console.error("approval inventory notification:", e.message));
     return res.json({ message: "Customer approval completed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }

@@ -50,6 +50,13 @@ const TAIL_OPEN = `(j.status = 'COMPLETED' AND EXISTS (SELECT 1 FROM job_stage t
 const OPEN_NOW = `(j.status = 'IN_PROGRESS' OR ${TAIL_OPEN})`;
 
 let ready = null;
+// Parts the customer supplies himself or that were marked "Not used" in Customer Approval are not our work: hide them from the bays
+let hideReady = null;
+const hideProvided = () => (hideReady ||= pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS unused_parts jsonb")
+  .then(() => true).catch(() => false));
+const providedSql = (alias) => `AND NOT EXISTS (SELECT 1 FROM job_customer_approval cp_ WHERE cp_.job_id = ${alias}.job_id AND cp_.parts_by = 'CLIENT'
+    AND (COALESCE(cp_.client_parts, '[]'::jsonb) @> to_jsonb(${alias}.id) OR COALESCE(cp_.unused_parts, '[]'::jsonb) @> to_jsonb(${alias}.id)))`;
+
 const ensure = () => (ready ||= pool.query(`
   CREATE TABLE IF NOT EXISTS job_bay_work (
     job_id      INTEGER PRIMARY KEY REFERENCES job (id) ON DELETE CASCADE,
@@ -295,7 +302,8 @@ router.get("/bay-station/:bayId", authenticateToken, async (req, res) => {
            FROM job_repair_item r WHERE r.job_id = $1 AND r.status = 'ACTIVE' ORDER BY r.id`, [current.jobId])
         .then((r) => r.rows).catch((e) => { console.error("bay station repairs:", e.message); return []; }));
       // issue status comes from the stock module (add_job_parts_stock.sql): reserved / issued / returned quantities of each line
-      const SP = (cols) => pool.query(`SELECT id, name, brand, quality, qty, stock_status AS stock, note${cols}, (SELECT u.used FROM job_bay_part_use u WHERE u.job_id = job_spare_part.job_id AND u.part_id = job_spare_part.id) AS used FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [current.jobId]).then((r) => r.rows);
+      const hide = (await hideProvided()) ? providedSql("job_spare_part") : "";
+      const SP = (cols) => pool.query(`SELECT id, name, brand, quality, qty, stock_status AS stock, note${cols}, (SELECT u.used FROM job_bay_part_use u WHERE u.job_id = job_spare_part.job_id AND u.part_id = job_spare_part.id) AS used FROM job_spare_part WHERE job_id = $1 ${hide} ORDER BY id`, [current.jobId]).then((r) => r.rows);
       current.spares = await SP(`, COALESCE(reserved_qty, 0)::float AS reserved, COALESCE(issued_qty, 0)::float AS issued, COALESCE(returned_qty, 0)::float AS returned`)
         .catch(() => SP(`, 0::float AS reserved, 0::float AS issued, 0::float AS returned`))   // the stock columns do not exist yet
         .catch((e) => { console.error("bay station spares:", e.message); return []; });
@@ -325,8 +333,8 @@ router.post("/bay-station/jobs/:jobId/start", authenticateToken, jobLock, async 
     if (open.rows[0].needsInspection) { await client.query("ROLLBACK"); return res.status(409).json({ code: "INSPECTION_PENDING", message: "Complete the Internal Inspection - 1 stage of this job first." }); }
     if (open.rows[0].needsJobCheck) { await client.query("ROLLBACK"); return res.status(409).json({ code: "JOBCHECK_PENDING", message: "Complete the Vehicle Job Inspection of this job first." }); }
     const busy = await client.query(
-      `SELECT j.job_no FROM job_bay_work w JOIN job j ON j.id = w.job_id
-        WHERE w.bay_id = $1 AND w.started_at IS NOT NULL AND w.finished_at IS NULL AND w.on_hold_at IS NULL AND w.job_id <> $2 LIMIT 1`, [bayId, jobId]);
+      `SELECT j.job_no FROM job_bay_work w JOIN job j ON j.id = w.job_id LEFT JOIN department d ON d.id = j.department_id
+        WHERE w.bay_id = $1 AND w.started_at IS NOT NULL AND w.finished_at IS NULL AND w.on_hold_at IS NULL AND w.job_id <> $2 AND ${OPEN_NOW} LIMIT 1`, [bayId, jobId]);
     if (busy.rowCount > 0) { await client.query("ROLLBACK"); return res.status(409).json({ message: `${busy.rows[0].job_no} is still working in this bay. Finish it first.` }); }
     const cur = (await client.query("SELECT started_at, finished_at, on_hold_at FROM job_bay_work WHERE job_id = $1", [jobId])).rows[0];
     if (cur?.on_hold_at && !cur.finished_at) { await client.query("ROLLBACK"); return res.status(409).json({ message: "This job is on hold. Use Resume." }); }
@@ -387,11 +395,12 @@ router.post("/bay-station/jobs/:jobId/finish", authenticateToken, jobLock, async
   if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
   try {
     await ensure();
+    const hide = (await hideProvided()) ? providedSql("p") : "";
     // every issued spare part must be marked used / not used (the stores need to know what to take back)
     const open = await pool.query(
       `SELECT count(*)::int AS n FROM job_spare_part p
         WHERE p.job_id = $1 AND COALESCE(p.issued_qty, 0) - COALESCE(p.returned_qty, 0) > 0
-          AND NOT EXISTS (SELECT 1 FROM job_bay_part_use u WHERE u.job_id = p.job_id AND u.part_id = p.id)`, [jobId]).then((x) => x.rows[0].n).catch(() => 0);   // 0 when the stock columns do not exist
+          AND NOT EXISTS (SELECT 1 FROM job_bay_part_use u WHERE u.job_id = p.job_id AND u.part_id = p.id) ${hide}`, [jobId]).then((x) => x.rows[0].n).catch(() => 0);   // 0 when the stock columns do not exist
     if (open > 0) return res.status(409).json({ message: `Mark the ${open} issued spare part${open === 1 ? "" : "s"} as Used / Not used first` });
     const r = await pool.query(
       `UPDATE job_bay_work SET finished_at = CURRENT_TIMESTAMP, finished_by = $2 WHERE job_id = $1 AND started_at IS NOT NULL AND finished_at IS NULL AND on_hold_at IS NULL RETURNING job_id`,
@@ -461,7 +470,8 @@ router.post("/bay-station/jobs/:jobId/remind-stores", authenticateToken, jobLock
     const info = (await pool.query(
       `SELECT j.job_no, j.reg_no, (SELECT b.name FROM department_bay b WHERE b.id = $2) AS bay FROM job j WHERE j.id = $1`, [jobId, await bayOfJob(jobId)])).rows[0];
     if (!info) return res.status(404).json({ message: "Job not found" });
-    const partsSql = (missing) => pool.query(`SELECT name, qty, ${missing} AS missing FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [jobId]).then((r) => r.rows);
+    const hide = (await hideProvided()) ? providedSql("job_spare_part") : "";
+    const partsSql = (missing) => pool.query(`SELECT name, qty, ${missing} AS missing FROM job_spare_part WHERE job_id = $1 ${hide} ORDER BY id`, [jobId]).then((r) => r.rows);
     const parts = await partsSql(`GREATEST(qty - GREATEST(COALESCE(issued_qty, 0) - COALESCE(returned_qty, 0), 0), 0)::float`)
       .catch(() => partsSql("qty::float"));   // the stock columns do not exist yet
     const list = parts.filter((p) => Number(p.missing) > 0);

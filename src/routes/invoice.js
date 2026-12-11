@@ -64,6 +64,8 @@ const DDL = [
   sort_order  integer NOT NULL DEFAULT 0
 )`,
   `CREATE INDEX IF NOT EXISTS idx_invoice_line_invoice ON public.invoice_line (invoice_id)`,
+  // the lines of the approved estimate that were removed from this invoice (they stay out when the invoice is refreshed from the estimate)
+  `CREATE TABLE IF NOT EXISTS public.invoice_line_removed (invoice_id integer NOT NULL REFERENCES public.invoice (id) ON DELETE CASCADE, line_key text NOT NULL, description text, amount numeric(14,2), reason text, removed_by integer, removed_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (invoice_id, line_key))`,
   `CREATE TABLE IF NOT EXISTS public.invoice_payment (
   id          serial PRIMARY KEY,
   invoice_id  integer NOT NULL REFERENCES public.invoice (id) ON DELETE CASCADE,
@@ -282,9 +284,9 @@ const parseRef = (v) => { const m = /^s(\d+)$/.exec(String(v || "")); if (m) ret
 const saleErr = (status, message) => Object.assign(new Error(message), { status, expose: true });
 // ---- permissions: the permission rows of admin_uimenudata (perm_key) that a role has ticked (admin_role.privileges holds their ids).
 // A permission whose row does not exist yet (permissions_invoice.sql not run) allows everybody, so nothing stops working before the setup.
-const PERMS = { return: "invoice.return", discount: "invoice.discount", edit: "invoice.edit", voidPayment: "invoice.void_payment", reopen: "dayclose.reopen", discountOver: "invoice.discount_over_limit" };
+const PERMS = { return: "invoice.return", discount: "invoice.discount", edit: "invoice.edit", voidPayment: "invoice.void_payment", reopen: "dayclose.reopen", discountOver: "invoice.discount_over_limit", removeEstimate: "invoice.remove_estimate_item" };
 async function permsOf(req) {
-  const out = {}; for (const k of Object.keys(PERMS)) out[k] = k !== "discountOver";   // discountOver is OFF until it is given (the max discount % keeps working)
+  const out = {}; for (const k of Object.keys(PERMS)) out[k] = k !== "discountOver" && k !== "removeEstimate";   // discountOver and removeEstimate are OFF until they are given (the max discount % keeps working)
   try {
     const r = await pool.query(
       `SELECT m.perm_key AS k, EXISTS (SELECT 1 FROM admin_user u JOIN admin_role r ON r.id = u.role_id WHERE u.id = $1 AND COALESCE(r.status, 'active') = 'active' AND m.id::text = ANY (r.privileges::text[])) AS ok
@@ -423,6 +425,7 @@ async function replaceLines(db, invoiceId, source, lines) {
   // the lines are rebuilt from the approved statement; the discount given to an item stays with that item (matched by kind + description + occurrence)
   const keep = new Map((await db.query("SELECT line_key, disc_mode, disc_value::float AS v FROM invoice_line WHERE invoice_id = $1 AND source = $2 AND line_key IS NOT NULL AND disc_value > 0", [invoiceId, source])).rows.map((x) => [x.line_key, x]));
   await db.query("DELETE FROM invoice_line WHERE invoice_id = $1 AND source = $2", [invoiceId, source]);
+  const gone = new Set((await db.query("SELECT line_key FROM invoice_line_removed WHERE invoice_id = $1", [invoiceId]).catch(() => ({ rows: [] }))).rows.map((x) => x.line_key));   // removed by the user: not added again
   let n = source === "EXTRA" ? 1000 : 0;
   const seen = new Map();
   for (const l of lines) {
@@ -430,6 +433,7 @@ async function replaceLines(db, invoiceId, source, lines) {
     const base = `${source}|${l.kind}|${l.description}`;
     const occ = (seen.get(base) || 0) + 1; seen.set(base, occ);
     const key = `${base}|${occ}`, d = keep.get(key);
+    if (gone.has(key)) continue;
     await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, line_key, disc_mode, disc_value, is_manual) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
       [invoiceId, source, l.kind, l.description, l.qty, r2(l.amount / (l.qty || 1)), l.amount, n, key, d ? d.disc_mode : "AMOUNT", d ? d.v : 0, Boolean(l.manual)]);
   }
@@ -529,8 +533,9 @@ async function view(db, rootId, saleId = null) {
       COALESCE(sale_customer_id, (SELECT customer_id FROM job WHERE id = invoice.job_id)) AS cid FROM invoice WHERE id = $1`, [inv.id]).catch(() => ({ rows: [] }))).rows[0] || {};
   const prof = tdr.cid ? (await db.query("SELECT tin, address FROM customer_tax_profile WHERE customer_id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0] || {} : {};
   const custAddr = tdr.cid ? (await db.query("SELECT NULLIF(btrim(address), '') AS a FROM customer WHERE id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0]?.a : null;   // the address typed at the customer registration
+  const removedLines = (await db.query("SELECT COUNT(*)::int AS n FROM invoice_line_removed WHERE invoice_id = $1", [inv.id]).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n;   // estimate items taken off this invoice
   const taxDetails = { buyerTin: tdr.buyerTin ?? prof.tin ?? "", buyerName: tdr.buyerName ?? "", buyerAddress: tdr.buyerAddress ?? custAddr ?? prof.address ?? "", buyerTel: tdr.buyerTel ?? "", odo: tdr.odo ?? "", place: tdr.place ?? "" };
-  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent };
+  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent };
 }
  
 // GET /jobs/:id  -> the invoice of the job (created / refreshed when needed). 404 + { exists: false } before the Customer Approval is completed
@@ -843,14 +848,45 @@ router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoi
   { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
   const lid = toInt(req.params.lid);
   if (!Number.isInteger(lid)) return { error: "Invalid line" };
+  // a line of the approved estimate (repair price, part, quotation, extra scope) can be removed too: it is remembered, so it does not come back when the invoice is refreshed from the estimate
+  const est = (await db.query("SELECT line_key AS k, description, amount::float AS amount FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source <> 'MANUAL'", [lid, inv.id])).rows[0];
+  if (est) {
+    // needs its own permission and a reason
+    if (!(await permsOf(req)).removeEstimate) return { error: "You are not allowed to remove an item of the approved estimate", status: 403 };
+    const reason = clean(req.body?.reason)?.slice(0, 300);
+    if (!reason || reason.length < 3) return { error: "Enter the reason for removing this item" };
+    if (est.k) await db.query("INSERT INTO invoice_line_removed (invoice_id, line_key, description, amount, reason, removed_by) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (invoice_id, line_key) DO NOTHING", [inv.id, est.k, est.description, est.amount, reason, currentUserId(req)]);
+    await db.query("DELETE FROM invoice_line WHERE id = $1 AND invoice_id = $2", [lid, inv.id]);
+    await audit(db, inv.id, req, "ITEM_REMOVE", `Estimate item removed: ${est.description} (Rs. ${fmtMoney(est.amount)}). Reason: ${reason}`, { description: est.description, amount: est.amount, reason, fromEstimate: true });
+    return null;
+  }
   const r = await db.query("DELETE FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source = 'MANUAL' RETURNING part_id, qty::float AS qty, stock_loc, description, amount::float AS amount", [lid, inv.id]);
-  if (!r.rowCount) return { error: "Only the lines added here can be removed" };
+  if (!r.rowCount) return { error: "This line was not found" };
   const l = r.rows[0];
   await audit(db, inv.id, req, "ITEM_REMOVE", `Item removed: ${l.description} x ${l.qty} (Rs. ${fmtMoney(l.amount)})`, { description: l.description, qty: l.qty, amount: l.amount });
   if (inv.sale && l.part_id) await stockBack(db, { partId: l.part_id, qty: l.qty, locationId: l.stock_loc, invoiceNo: inv.no, userId: currentUserId(req) });
   return null;
 }));
  
+// POST /jobs/:id/lines/restore  -> the removed estimate items come back (the invoice is rebuilt from the approved estimate)
+router.post("/jobs/:id/lines/restore", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only the invoice of a job has estimate items" };
+  if (!(await permsOf(req)).removeEstimate) return { error: "You are not allowed to restore the items of the approved estimate", status: 403 };
+  if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
+  if (inv.status === "PAID") return { error: "The invoice is paid in full and locked. Void the payment first to change it." };
+  if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
+  { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
+  const n = (await db.query("DELETE FROM invoice_line_removed WHERE invoice_id = $1", [inv.id])).rowCount;
+  if (!n) return { error: "Nothing was removed" };
+  const paidRows = (await db.query("SELECT COUNT(*)::int AS n FROM invoice_payment WHERE invoice_id = $1 AND voided_at IS NULL", [inv.id])).rows[0].n;
+  if (paidRows > 0) return { error: "The invoice has payments. Void them first to bring the removed items back." };
+  const [pre, extra] = await Promise.all([approvalLines(pool, root), extraLines(pool, root)]);
+  if (pre?.completed) await replaceLines(db, inv.id, "APPROVAL", pre.lines);
+  await replaceLines(db, inv.id, "EXTRA", extra);
+  await audit(db, inv.id, req, "ITEM_ADD", `${n} removed estimate item(s) restored`, { restored: n });
+  return null;
+}));
+
 // GET /sale-parts?q=   -> inventory items for a counter sale (with the stock that can be sold)
 router.get("/sale-parts", authenticateToken, async (req, res) => {
   const q = String(req.query.q || "").trim().slice(0, 60) || null;

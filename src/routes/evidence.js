@@ -560,7 +560,10 @@ router.get("/public/vehicle-evidence/:token", async (req, res) => {
   if (!token || !/^[a-f0-9]{16,64}$/.test(token)) return res.status(404).json({ message: "Report not found" });
   try {
     const r = await pool.query(
-      `SELECT e.job_id, e.more_details AS "moreDetails", e.updated_at AS "updatedAt", j.job_no AS "jobNo", j.reg_no AS "regNo", d.name AS "departmentName",
+      `SELECT e.job_id, e.more_details AS "moreDetails", e.updated_at AS "updatedAt",
+              to_char((e.updated_at AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'Asia/Colombo', 'DD FMMonth YYYY') AS "updatedDate",
+              to_char((e.updated_at AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'Asia/Colombo', 'HH24:MI') AS "updatedTime",   -- Sri Lanka time, whatever the time zone of the server or of the customer's phone
+              j.job_no AS "jobNo", j.reg_no AS "regNo", d.name AS "departmentName",
               CASE WHEN d.id IS NULL OR j.current_stage_no = 4 THEN 'UPLOAD_ONLY' ELSE COALESCE(d.evidence_mode, 'FULL') END AS "evidenceMode",
               e.property_inside AS "propertyInside"
        FROM job_evidence e JOIN job j ON j.id = e.job_id LEFT JOIN department d ON d.id = j.department_id

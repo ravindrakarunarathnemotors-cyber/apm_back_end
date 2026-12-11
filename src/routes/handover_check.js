@@ -27,7 +27,6 @@ const router = express.Router();
 const ITEMS = [
   ["B", "Customer property is ready to return"],
   ["C", "Keys available"],
-  ["D", "ERP updated"],
   ["E", "Customer awareness is ready to present"],
 ];
 const KEYS = ITEMS.map((x) => x[0]);
@@ -155,8 +154,8 @@ router.post("/jobs/:id/handover-check/complete", authenticateToken, async (req, 
         stageNo = next;
       }
     }
-    // Handover Readiness completed: the job is COMPLETED now (it leaves the In progress lists). Wash is excluded: its Delivery Review comes after the handover and needs an open job
-    if (job.stageNo === job.thisStageNo && !/^wash$/i.test(job.departmentName || "")) await client.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'IN_PROGRESS'", [jobId]);
+    // Handover Readiness completed: the job is COMPLETED now (it leaves the In progress lists)
+    if (job.stageNo === job.thisStageNo) await client.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'IN_PROGRESS'", [jobId]);
     await client.query("COMMIT");
     return res.json({ message: "Completed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });
   } catch (e) {
