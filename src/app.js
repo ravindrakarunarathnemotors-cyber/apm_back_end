@@ -46,6 +46,8 @@ const bank_accounts= require("./routes/bank_account");
 const cheques= require("./routes/cheque");
 const expense= require("./routes/expense");
 const payable= require("./routes/payable");
+const inspection_sheet= require("./routes/inspection_sheet");
+const job_reports= require("./routes/job_reports");
 
 
 require('dotenv').config();
@@ -159,6 +161,8 @@ app.use("/bank_accounts", bank_accounts);
 app.use("/cheques", cheques); 
 app.use("/expense-api", expense); 
 app.use("/payables-api", payable); 
+app.use("/inspection_sheet", inspection_sheet); 
+app.use("/job_reports", job_reports); 
 
 
 

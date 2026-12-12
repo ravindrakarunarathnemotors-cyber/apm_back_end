@@ -118,6 +118,8 @@ const DDL = [
   `ALTER TABLE public.job_cancellation ADD COLUMN IF NOT EXISTS fee_invoice_id integer`,
   // "job completed -> invoice ready" notification is sent once per job
   `CREATE TABLE IF NOT EXISTS public.job_invoice_notice (job_id integer PRIMARY KEY, notified_at timestamptz NOT NULL DEFAULT now())`,
+  // "payment complete -> hand the vehicle over" notification to the job's consultant is sent once per invoice
+  `CREATE TABLE IF NOT EXISTS public.invoice_paid_notice (invoice_id integer PRIMARY KEY, notified_at timestamptz NOT NULL DEFAULT now())`,
   // the invoice screens read these by invoice / job on every open
   `CREATE INDEX IF NOT EXISTS invoice_line_invoice_idx ON public.invoice_line (invoice_id)`,
   `CREATE INDEX IF NOT EXISTS invoice_payment_invoice_idx ON public.invoice_payment (invoice_id)`,
@@ -345,17 +347,53 @@ async function nextInvoiceNo(db, cfg, tax = false) {
   return (await db.query("SELECT $1::text || lpad(nextval('invoice_no_seq')::text, $2::int, '0') AS n", [prefix, digits])).rows[0].n;
 }
 
+// the MAIN job of a transfer chain (A -> B -> C: the main job of C is A). Every job of the chain uses the invoice of the main job.
 async function rootJobId(db, jobId) {
   try {
-    const r = await db.query("SELECT id, source_job_id AS \"sourceId\" FROM job WHERE id = $1", [jobId]);
-    return r.rows[0] ? r.rows[0].sourceId || r.rows[0].id : null;
+    const r = await db.query(
+      `WITH RECURSIVE up AS (
+         SELECT id, source_job_id, 0 AS depth FROM job WHERE id = $1
+         UNION ALL
+         SELECT j.id, j.source_job_id, up.depth + 1 FROM job j JOIN up ON j.id = up.source_job_id WHERE up.depth < 10
+       ) SELECT id FROM up WHERE source_job_id IS NULL ORDER BY depth LIMIT 1`, [jobId]);
+    if (r.rows[0]) return r.rows[0].id;
+    return (await db.query("SELECT id FROM job WHERE id = $1", [jobId])).rows[0]?.id || null;
   } catch (_) {
     // source_job_id does not exist yet (create_dept_transfer.sql not run): every job has its own invoice
     const r = await db.query("SELECT id FROM job WHERE id = $1", [jobId]);
     return r.rows[0]?.id || null;
   }
 }
- 
+
+// the jobs made from the main job by "Transfer to other departments" (also the ones made from those), without the main job itself
+const LINKED_CTE = `WITH RECURSIVE c AS (SELECT id FROM job WHERE source_job_id = $1 UNION SELECT j.id FROM job j JOIN c ON j.source_job_id = c.id)`;
+async function linkedIds(db, root) {
+  try { return (await db.query(`${LINKED_CTE} SELECT id FROM c WHERE id <> $1 ORDER BY id`, [root])).rows.map((x) => x.id); } catch (_) { return []; }
+}
+async function linkedJobsOf(db, root) {
+  try {
+    return (await db.query(`${LINKED_CTE} SELECT j.id, j.job_no AS "jobNo", d.name AS department, j.status FROM job j JOIN c ON c.id = j.id LEFT JOIN department d ON d.id = j.department_id WHERE j.id <> $1 ORDER BY j.id`, [root])).rows;
+  } catch (_) { return []; }
+}
+// the approved charges of every linked job (its Customer Approval, its Extra Job Scopes). The Wash fluids / wash types are added by wash_invoice.helper.js (lines W<job> / D<job>).
+async function linkedLines(db, ids) {
+  const out = [];
+  for (const id of ids) {
+    try {
+      const [pre, extra] = await Promise.all([approvalLines(db, id), extraLines(db, id)]);
+      out.push({ id, pre, extra });
+    } catch (e) { console.error("linked job lines", id, e.message); }
+  }
+  return out;
+}
+// the lines of a linked job live in the invoice of the main job under their own source: L<job> = approved estimate, X<job> = Extra Job Scope
+async function applyLinked(db, invoiceId, items) {
+  for (const it of items) {
+    if (it.pre?.completed) await replaceLines(db, invoiceId, `L${it.id}`, it.pre.lines);
+    await replaceLines(db, invoiceId, `X${it.id}`, it.extra);
+  }
+}
+
 async function recalc(db, invoiceId) {
   const inv = (await db.query("SELECT status, discount_amount::float AS d, disc_mode AS dm, disc_value::float AS dv, tax_enabled AS t, tax_percent::float AS p, returned_amount::float AS ra, refunded_amount::float AS fa FROM invoice WHERE id = $1 FOR UPDATE", [invoiceId])).rows[0];
   // the discount of every item: a percentage of the item amount, or an amount (never more than the item amount)
@@ -426,7 +464,7 @@ async function replaceLines(db, invoiceId, source, lines) {
   const keep = new Map((await db.query("SELECT line_key, disc_mode, disc_value::float AS v FROM invoice_line WHERE invoice_id = $1 AND source = $2 AND line_key IS NOT NULL AND disc_value > 0", [invoiceId, source])).rows.map((x) => [x.line_key, x]));
   await db.query("DELETE FROM invoice_line WHERE invoice_id = $1 AND source = $2", [invoiceId, source]);
   const gone = new Set((await db.query("SELECT line_key FROM invoice_line_removed WHERE invoice_id = $1", [invoiceId]).catch(() => ({ rows: [] }))).rows.map((x) => x.line_key));   // removed by the user: not added again
-  let n = source === "EXTRA" ? 1000 : 0;
+  let n = source === "EXTRA" ? 1000 : /^X\d/.test(source) ? 1500 : /^L\d/.test(source) ? 500 : 0;
   const seen = new Map();
   for (const l of lines) {
     n += 1;
@@ -512,7 +550,7 @@ async function view(db, rootId, saleId = null) {
             CASE WHEN gross_total = 0 THEN total + returned_amount ELSE gross_total END::float AS "grossTotal", returned_amount::float AS "returnedAmount", refunded_amount::float AS "refundedAmount"
      FROM invoice WHERE ${saleId ? "id = $1 AND job_id IS NULL" : "job_id = $1"}`, [saleId || rootId])).rows[0];
   if (!inv) return null;
-  const [lines, pays, cfg, company, returns] = await Promise.all([
+  const [lines, pays, cfg, company, returns, linkedJobs] = await Promise.all([
     db.query(`SELECT id, source, kind, description, qty::float AS qty, unit_price::float AS "unitPrice", amount::float AS amount, part_id AS "partId", COALESCE(is_manual, false) AS "isManual",
                      disc_mode AS "discMode", disc_value::float AS "discValue", disc_amount::float AS "discAmount", (amount - disc_amount)::float AS net,
                      COALESCE((SELECT SUM(rl.qty) FROM sales_return_line rl WHERE rl.invoice_line_id = invoice_line.id), 0)::float AS "returnedQty" FROM invoice_line WHERE invoice_id = $1 ORDER BY sort_order, id`, [inv.id]),
@@ -523,6 +561,7 @@ async function view(db, rootId, saleId = null) {
     cachedSettings(db),
     cachedCompany(db),
     inv.isSale ? returnsOf(db, inv.id) : Promise.resolve([]),
+    rootId && !saleId ? linkedJobsOf(db, rootId) : Promise.resolve([]),
   ]);
   const doc = {
     footerNote: cfg.footerNote || "", terms: cfg.terms || [],
@@ -535,7 +574,7 @@ async function view(db, rootId, saleId = null) {
   const custAddr = tdr.cid ? (await db.query("SELECT NULLIF(btrim(address), '') AS a FROM customer WHERE id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0]?.a : null;   // the address typed at the customer registration
   const removedLines = (await db.query("SELECT COUNT(*)::int AS n FROM invoice_line_removed WHERE invoice_id = $1", [inv.id]).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n;   // estimate items taken off this invoice
   const taxDetails = { buyerTin: tdr.buyerTin ?? prof.tin ?? "", buyerName: tdr.buyerName ?? "", buyerAddress: tdr.buyerAddress ?? custAddr ?? prof.address ?? "", buyerTel: tdr.buyerTel ?? "", odo: tdr.odo ?? "", place: tdr.place ?? "" };
-  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent };
+  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent, linkedJobs };
 }
  
 // GET /jobs/:id  -> the invoice of the job (created / refreshed when needed). 404 + { exists: false } before the Customer Approval is completed
@@ -547,7 +586,8 @@ router.get("/list", authenticateToken, async (req, res) => {
   const from = dateOk(req.query.from), to = dateOk(req.query.to);
   const pageSize = Math.min(100, Math.max(5, parseInt(req.query.pageSize, 10) || 20));
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-  const where = `WHERE ($1::text IS NULL OR i.invoice_no ILIKE '%' || $1 || '%' OR COALESCE(j.job_no, cj.job_no) ILIKE '%' || $1 || '%' OR COALESCE(j.reg_no, i.sale_reg_no) ILIKE '%' || $1 || '%' OR COALESCE(c.customer_name, i.sale_customer_name) ILIKE '%' || $1 || '%')
+  const where = `WHERE ($1::text IS NULL OR i.invoice_no ILIKE '%' || $1 || '%' OR COALESCE(j.job_no, cj.job_no) ILIKE '%' || $1 || '%' OR COALESCE(j.reg_no, i.sale_reg_no) ILIKE '%' || $1 || '%' OR COALESCE(c.customer_name, i.sale_customer_name) ILIKE '%' || $1 || '%'
+                        OR (i.job_id IS NOT NULL AND EXISTS (WITH RECURSIVE c AS (SELECT id FROM job WHERE source_job_id = i.job_id UNION SELECT j2.id FROM job j2 JOIN c ON j2.source_job_id = c.id) SELECT 1 FROM job lj JOIN c ON c.id = lj.id WHERE lj.job_no ILIKE '%' || $1 || '%')))
                    AND ($2::text IS NULL OR (CASE WHEN $2 = 'CREDIT' THEN (i.status IN ('UNPAID','PARTIAL') AND EXISTS (SELECT 1 FROM invoice_payment cp WHERE cp.invoice_id = i.id AND cp.method = 'CREDIT' AND cp.voided_at IS NULL)) ELSE i.status = $2 END)) AND ($3::date IS NULL OR i.created_at::date >= $3::date) AND ($4::date IS NULL OR i.created_at::date <= $4::date)`;
   const from_ = `FROM invoice i LEFT JOIN job j ON j.id = i.job_id LEFT JOIN job cj ON cj.id = i.cancelled_job_id LEFT JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id`;
   syncOpenInvoices().catch(() => {});   // runs in the background (never makes the list wait): brings open invoices up to date with the approved estimate + Extra Job Scopes
@@ -555,6 +595,7 @@ router.get("/list", authenticateToken, async (req, res) => {
     const [rows, sum] = await Promise.all([
       pool.query(
         `SELECT i.id, i.invoice_no AS "invoiceNo", i.job_id AS "jobId", CASE WHEN i.job_id IS NULL THEN 's' || i.id ELSE i.job_id::text END AS ref, (i.job_id IS NULL AND i.cancelled_job_id IS NULL) AS "isSale", (i.cancelled_job_id IS NOT NULL) AS "isCancelFee",
+                COALESCE((WITH RECURSIVE c AS (SELECT id FROM job WHERE source_job_id = i.job_id UNION SELECT j2.id FROM job j2 JOIN c ON j2.source_job_id = c.id) SELECT json_agg(json_build_object('jobNo', lj.job_no, 'department', ld.name) ORDER BY lj.id) FROM job lj JOIN c ON c.id = lj.id LEFT JOIN department ld ON ld.id = lj.department_id WHERE lj.id <> i.job_id), '[]'::json) AS "linkedJobs",
                 COALESCE(j.job_no, cj.job_no) AS "jobNo", j.status AS "jobStatus", (j.status = 'COMPLETED' OR (COALESCE((to_jsonb(d)->>'requires_initial_approval')::boolean, false) AND COALESCE((to_jsonb(d)->>'has_dept_transfer')::boolean, false) AND (to_jsonb(d)->>'dept_transfer_stage_no') IS NOT NULL AND (j.current_stage_no > (to_jsonb(d)->>'dept_transfer_stage_no')::int OR EXISTS (SELECT 1 FROM job_stage ts WHERE ts.job_id = j.id AND ts.stage_no = (to_jsonb(d)->>'dept_transfer_stage_no')::int AND ts.status = 'COMPLETED'))) OR (COALESCE((to_jsonb(d)->>'has_job_end')::boolean, false) AND (to_jsonb(d)->>'job_end_stage_no') IS NOT NULL               AND (j.current_stage_no > (to_jsonb(d)->>'job_end_stage_no')::int                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS "jobDone", COALESCE(j.reg_no, i.sale_reg_no) AS "regNo", COALESCE(c.customer_name, i.sale_customer_name) AS "customerName",
                 i.status, i.subtotal::float AS subtotal, i.discount_amount::float AS discount, i.tax_amount::float AS tax, i.total::float AS total, i.paid_amount::float AS paid,
                 GREATEST(i.total - i.paid_amount, 0)::float AS balance, i.created_at AS "createdAt",
@@ -590,16 +631,22 @@ async function refreshOne(root, sig) {
   if (refreshing.has(root)) return;
   refreshing.add(root);
   try {
-    const [pre, extra] = await Promise.all([approvalLines(pool, root), extraLines(pool, root)]);
+    const lids = await linkedIds(pool, root);
+    const [pre, extra, lk] = await Promise.all([approvalLines(pool, root), extraLines(pool, root), linkedLines(pool, lids)]);
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const inv = (await client.query("SELECT id FROM invoice WHERE job_id = $1 AND status = 'UNPAID' FOR UPDATE", [root])).rows[0];
-      const paid = inv ? (await client.query("SELECT COUNT(*)::int AS n FROM invoice_payment WHERE invoice_id = $1 AND voided_at IS NULL", [inv.id])).rows[0].n : 1;
-      if (inv && paid === 0) {
-        if (pre?.completed) await replaceLines(client, inv.id, "APPROVAL", pre.lines);
-        await replaceLines(client, inv.id, "EXTRA", extra);
-        await recalc(client, inv.id);
+      const inv = (await client.query("SELECT id, status FROM invoice WHERE job_id = $1 AND status <> 'CANCELLED' FOR UPDATE", [root])).rows[0];
+      if (inv) {
+        const paid = (await client.query("SELECT COUNT(*)::int AS n FROM invoice_payment WHERE invoice_id = $1 AND voided_at IS NULL", [inv.id])).rows[0].n;
+        const open = inv.status === "UNPAID" && paid === 0;
+        if (open) {   // the main job's own lines change only while nothing is paid
+          if (pre?.completed) await replaceLines(client, inv.id, "APPROVAL", pre.lines);
+          await replaceLines(client, inv.id, "EXTRA", extra);
+        }
+        // the charges of the transferred jobs are added also after a payment (the customer owes them in addition), like the Wash fluids
+        if (lk.length) await applyLinked(client, inv.id, lk);
+        if (open || lk.length) await recalc(client, inv.id);
       }
       await client.query("COMMIT");
       if (sig) refreshed.set(root, { sig, t: Date.now() });
@@ -631,13 +678,14 @@ async function syncOpenInvoicesNow() {
 const refreshed = new Map();
 async function jobSignature(root) {
   try {
+    const ids = [root, ...(await linkedIds(pool, root))];   // the transferred jobs count too
     const r = await pool.query(
-      `SELECT (SELECT updated_at::text FROM job_customer_approval WHERE job_id = $1) AS a,
-              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_extra_scope x WHERE x.job_id = $1) AS b,
-              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_spare_part x WHERE x.job_id = $1) AS c,
-              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_repair_item x WHERE x.job_id = $1) AS d,
+      `SELECT (SELECT string_agg(updated_at::text, ',' ORDER BY job_id) FROM job_customer_approval WHERE job_id = ANY($2::int[])) AS a,
+              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_extra_scope x WHERE x.job_id = ANY($2::int[])) AS b,
+              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_spare_part x WHERE x.job_id = ANY($2::int[])) AS c,
+              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_repair_item x WHERE x.job_id = ANY($2::int[])) AS d,
               (SELECT price_markup_percent::text || '/' || COALESCE(spare_markup_percent::text, '-') FROM job WHERE id = $1) AS e,
-              (SELECT COUNT(*) FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id WHERE i.job_id = $1) AS f`, [root]);   // ONE round trip
+              (SELECT COUNT(*) FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id WHERE i.job_id = $1) AS f`, [root, ids]);
     return JSON.stringify(r.rows[0]);
   } catch (_) { return null; }
 }
@@ -661,17 +709,18 @@ router.get("/jobs/:id", authenticateToken, async (req, res) => {
   //  - open: if the estimate / extra scopes / lines changed, the refresh runs in the background and the screen asks again ("refreshing")
   const T0 = Date.now();
   // everything is asked at the same time (one round trip instead of four in a row)
-  const [cur0r, sigNow, jobNow, vNow, permissions] = await Promise.all([
+  const [cur0r, sigNow, jobNow, vNow, permissions, lidsNow] = await Promise.all([
     pool.query(`SELECT i.id, i.status, EXISTS (SELECT 1 FROM invoice_payment p WHERE p.invoice_id = i.id AND p.voided_at IS NULL) AS "hasPay" FROM invoice i WHERE i.job_id = $1`, [root]).catch(() => ({ rows: [] })),
     jobSignature(root),
     jobInfo(pool, root).catch(() => null),
     view(pool, root).catch(() => null),
     permsOf(req),
+    linkedIds(pool, root),
   ]);
   const cur0 = cur0r.rows[0];
   if (cur0 && vNow) {
     let stale = false;
-    if (cur0.status !== "CANCELLED" && !cur0.hasPay) {
+    if (cur0.status !== "CANCELLED" && (!cur0.hasPay || lidsNow.length > 0)) {   // with transferred jobs the invoice is brought up to date also after a payment
       const seen = refreshed.get(root);
       stale = !(sigNow && seen && seen.sig === sigNow && Date.now() - seen.t < 90000);
       if (stale) refreshOne(root, sigNow);   // background
@@ -683,11 +732,12 @@ router.get("/jobs/:id", authenticateToken, async (req, res) => {
   const sig = null;
   // everything that is only READ (the approved statement, the extra scope lines) is read before the transaction:
   // those reads tolerate a missing table, and a failed query inside a transaction would abort all the rest of it
-  let pre = null, extra = [];
+  let pre = null, extra = [], lk = [];
   try {
     // the estimate / extra scope lines are only used while the invoice is open (no payment, not cancelled) or when it must be created
     const cur = (await pool.query(`SELECT i.status, (SELECT COUNT(*)::int FROM invoice_payment p WHERE p.invoice_id = i.id AND p.voided_at IS NULL) AS paid FROM invoice i WHERE i.job_id = $1`, [root])).rows[0];
     if (!cur || (cur.status !== "CANCELLED" && cur.paid === 0)) [pre, extra] = await Promise.all([approvalLines(pool, root), extraLines(pool, root)]);
+    if (!cur || cur.status !== "CANCELLED") lk = await linkedLines(pool, await linkedIds(pool, root));
   } catch (e) { console.error("load invoice (read):", e.code, e.message, e.stack); return res.status(500).json({ message: "Server error" }); }
   const cancelledJob = (await pool.query("SELECT 1 FROM job_cancellation WHERE job_id = $1", [jobId]).catch(() => ({ rowCount: 0 }))).rowCount > 0
     || (await pool.query("SELECT 1 FROM job_cancellation WHERE job_id = $1", [root]).catch(() => ({ rowCount: 0 }))).rowCount > 0;
@@ -703,6 +753,7 @@ router.get("/jobs/:id", authenticateToken, async (req, res) => {
     const paidRows = (await client.query("SELECT COUNT(*)::int AS n FROM invoice_payment WHERE invoice_id = $1 AND voided_at IS NULL", [id])).rows[0].n;
     if (!cancelledJob && inv.status !== "CANCELLED" && paidRows === 0 && pre?.completed) await replaceLines(client, id, "APPROVAL", pre.lines);
     if (!cancelledJob && inv.status !== "CANCELLED" && paidRows === 0) { await replaceLines(client, id, "EXTRA", extra); await recalc(client, id); }
+    if (!cancelledJob && inv.status !== "CANCELLED" && lk.length) { await applyLinked(client, id, lk); await recalc(client, id); }
     await client.query("COMMIT");
     const T3 = Date.now();
     const [job, v] = await Promise.all([jobInfo(pool, root), view(pool, root)]);
@@ -883,6 +934,7 @@ router.post("/jobs/:id/lines/restore", authenticateToken, (req, res) => withInvo
   const [pre, extra] = await Promise.all([approvalLines(pool, root), extraLines(pool, root)]);
   if (pre?.completed) await replaceLines(db, inv.id, "APPROVAL", pre.lines);
   await replaceLines(db, inv.id, "EXTRA", extra);
+  await applyLinked(db, inv.id, await linkedLines(pool, await linkedIds(pool, root)));
   await audit(db, inv.id, req, "ITEM_ADD", `${n} removed estimate item(s) restored`, { restored: n });
   return null;
 }));
@@ -1164,6 +1216,7 @@ router.post("/jobs/:id/payments", authenticateToken, (req, res) => withInvoice(r
   // the payment is saved: once the request has been answered successfully, the customer gets the SMS with the invoice link
   const ctx = { origin: req.headers.origin, proto: req.headers["x-forwarded-proto"] || req.protocol, host: req.get("host"), baseUrl: req.baseUrl };
   if (!b.noSms && b.method !== "CREDIT") res.once("finish", () => { if (res.statusCode === 200) sendInvoiceSms(inv.id, amount, ctx); });
+  if (b.method !== "CREDIT") res.once("finish", () => { if (res.statusCode === 200) notifyPaidToConsultant(inv.id); });   // the consultant is told when the invoice is paid in full
   return null;
 }));
  
@@ -1202,6 +1255,23 @@ let sendPushToUser = null;
   }
 }
 
+
+// The invoice of a job is PAID in full -> the consultant of the job gets a notification: "payment complete, hand the vehicle over" (once per invoice; a problem here never affects the payment)
+async function notifyPaidToConsultant(invoiceId) {
+  try {
+    if (!sendPushToUser) { console.error("paid notification: the push file (exports sendPushToUser) was not found in this folder"); return; }
+    const i = (await pool.query(
+      `SELECT i.invoice_no AS no, i.status, j.id AS "jobId", j.job_no AS "jobNo", j.reg_no AS reg, j.consultant_id AS "consultantId", c.customer_name AS customer
+         FROM invoice i JOIN job j ON j.id = i.job_id LEFT JOIN customer c ON c.id = j.customer_id WHERE i.id = $1`, [invoiceId])).rows[0];
+    if (!i || i.status !== "PAID" || !i.consultantId) return;
+    // transferred jobs (Wash -> Mechanical ...) that are still being worked on: the vehicle cannot be handed over yet (checked again when such a job ends)
+    const busy = await pool.query(`${LINKED_CTE} SELECT 1 FROM job lj JOIN c ON c.id = lj.id WHERE lj.id <> $1 AND lj.status = 'IN_PROGRESS' AND NOT EXISTS (SELECT 1 FROM job_end e WHERE e.job_id = lj.id AND e.copied_at IS NOT NULL) LIMIT 1`, [i.jobId]).catch(() => ({ rowCount: 0 }));
+    if (busy.rowCount) return;
+    const first = await pool.query("INSERT INTO invoice_paid_notice (invoice_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING invoice_id", [invoiceId]);
+    if (!first.rowCount) return;
+    await sendPushToUser(i.consultantId, { title: "Payment complete · hand over the vehicle", body: `${i.reg} · ${i.jobNo}${i.customer ? ` (${i.customer})` : ""}: ${i.no} is paid in full. You can hand the vehicle over.`, tag: `paid-${invoiceId}` });
+  } catch (e) { console.error("paid notification:", e.message); }
+}
 
 // ---------- the invoice the customer gets by SMS when a payment is recorded (a page of the website, like the evidence report) ----------
 const esc = (x) => String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1335,6 +1405,8 @@ router.post("/jobs/:id/notify-ready", authenticateToken, async (req, res) => {
     if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
     const root = await rootJobId(pool, jobId).catch(() => null);
     if (!root) return res.status(404).json({ message: "Job not found" });
+    // a job of the chain has ended: if the invoice is already paid in full, the consultant is told now (in the background)
+    pool.query("SELECT id FROM invoice WHERE job_id = $1", [root]).then((r) => { if (r.rows[0]) return notifyPaidToConsultant(r.rows[0].id); }).catch(() => {});
     const job = await jobInfo(pool, root);
     if (!job || job.status === "CANCELLED" || !job.isCompleted) return res.json({ sent: false, reason: "not completed" });
     // the job is finished: its status becomes COMPLETED (the Jobs dashboard / tables show it)
@@ -1668,3 +1740,4 @@ module.exports.createInvoice = createInvoice;
 module.exports.replaceLines = replaceLines;
 module.exports.recalc = recalc;
 module.exports.rootJobId = rootJobId;
+module.exports.linkedIds = linkedIds;

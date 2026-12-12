@@ -271,6 +271,21 @@ const readItem = (b) => {
     bin: clean(b?.binLocation)?.slice(0, 40) || null, supplierId: Number.isInteger(toInt(b?.supplierId)) ? toInt(b.supplierId) : null, description: clean(b?.description)?.slice(0, 2000) || null, imageUrl: clean(b?.imageUrl)?.slice(0, 500) || null, trackBatch: b?.trackBatch === true || b?.trackBatch === "true", isActive: b?.isActive !== false,
   };
 };
+// Item name and Part number (OEM) must be unique (ignoring case and spaces). exceptId = the item being edited; only a changed value is checked,
+// so an item that already has a twin can still be edited. Returns the message, or null.
+async function duplicateOf(db, v, exceptId = null) {
+  const cur = exceptId ? (await db.query("SELECT name, part_no FROM spare_part WHERE id = $1", [exceptId])).rows[0] : null;
+  const norm = (x) => String(x ?? "").trim().toLowerCase();
+  if (v.name && (!cur || norm(cur.name) !== norm(v.name))) {
+    const r = await db.query("SELECT part_no FROM spare_part WHERE lower(btrim(name)) = lower(btrim($1)) AND id IS DISTINCT FROM $2 LIMIT 1", [v.name, exceptId]);
+    if (r.rowCount) return `An item named "${v.name}" already exists`;
+  }
+  if (v.partNo && (!cur || norm(cur.part_no) !== norm(v.partNo))) {
+    const r = await db.query("SELECT name FROM spare_part WHERE lower(btrim(part_no)) = lower(btrim($1)) AND id IS DISTINCT FROM $2 LIMIT 1", [v.partNo, exceptId]);
+    if (r.rowCount) return `The part number "${v.partNo}" is already used by "${r.rows[0].name}"`;
+  }
+  return null;
+}
 // POST /inventory/items   (new items start with 0 stock: receive stock with a GRN)
 router.post("/inventory/items", authenticateToken, async (req, res) => {
   const v = readItem(req.body); if (v.error) return res.status(400).json({ message: v.error });
@@ -282,6 +297,8 @@ router.post("/inventory/items", authenticateToken, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const dup = await duplicateOf(client, v);
+    if (dup) throw fail(409, dup);
     const r = await client.query(
       `INSERT INTO spare_part (part_no, name, brand, quality, price, stock_qty, category_id, unit, reorder_level, oem_no, sku, barcode, reorder_qty, bin_location, cost_price, track_batch, description, image_url, supplier_id,
                                  manufacturer, country_of_origin, hs_code, qr_code, warranty_months, classification, rack_no, rack_row, daily_demand, lead_time_days, safety_stock)
@@ -308,6 +325,8 @@ router.put("/inventory/items/:id", authenticateToken, async (req, res) => {
   const id = toInt(req.params.id); if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid item" });
   const v = readItem(req.body); if (v.error) return res.status(400).json({ message: v.error });
   try {
+    const dup = await duplicateOf(pool, v, id);
+    if (dup) return res.status(409).json({ message: dup });
     const r = await pool.query(
       `UPDATE spare_part SET part_no = $2, name = $3, brand = $4, quality = $5, price = $6, category_id = $7, unit = $8, reorder_level = $9, is_active = $10,
               oem_no = $11, sku = $12, barcode = $13, reorder_qty = $14, bin_location = $15, cost_price = $16, track_batch = $17, description = $18, image_url = $19, supplier_id = $20, manufacturer = $21, country_of_origin = $22, hs_code = $23, qr_code = $24, warranty_months = $25, classification = $26, rack_no = $27, rack_row = $28, daily_demand = $29, lead_time_days = $30, safety_stock = $31, updated_at = CURRENT_TIMESTAMP

@@ -326,7 +326,7 @@ router.get("/drying-fluid-parts", authenticateToken, async (req, res) => {
     if (/transmission|gear|atf|cvt/.test(fname)) pat.push("%atf%", "%cvt%", "%gear%", "%transmission%");
     if (!pat.length) pat.push("%oil%", "%fluid%", "%coolant%", "%lubricant%");
     const r = await pool.query(
-      `SELECT p.id, p.name, p.brand, p.part_no AS "partNo", p.unit, p.price::float AS price, p.stock_qty AS "stockQty, p.image_url AS "imageUrl"
+      `SELECT p.id, p.name, p.brand, p.part_no AS "partNo", p.unit, p.price::float AS price, p.stock_qty AS "stockQty", p.image_url AS "imageUrl"
          FROM spare_part p LEFT JOIN inventory_category c ON c.id = p.category_id
         WHERE p.is_active
           AND (CASE WHEN $1::text IS NULL THEN (p.name ILIKE ANY($2::text[]) OR c.name ILIKE ANY($2::text[]))

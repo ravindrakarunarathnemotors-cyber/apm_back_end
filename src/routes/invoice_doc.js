@@ -82,6 +82,7 @@ ${taxLH ? taxInvoiceHtml({
   mode: [...new Set(pays.filter((p) => p.method !== "CREDIT").map((p) => String(p.method || "").replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase())))].join(", ") || "CREDIT",
 }, esc) : `<div class="head"><div><h1>${I.taxEnabled ? "TAX INVOICE" : "INVOICE"}</h1><div class="no">${esc(I.invoiceNo)}</div>${I.vatRegNo ? `<div class="sm">VAT Reg. No: ${esc(I.vatRegNo)}</div>` : ""}</div><div class="stamp ${stamp.split(" ")[0]}">${stamp}</div></div>
 <div class="meta"><div><span>Bill to</span><b>${esc(row.customer || "")}</b></div><div><span>Vehicle</span><b>${esc(row.reg || "-")}</b></div><div><span>Date</span><b>${esc(dateOf(I.createdAt))}</b></div>${row.jobNo ? `<div><span>Job</span><b>${esc(row.jobNo)}</b></div>` : ""}</div>
+${(v.linkedJobs || []).length ? `<div class="sm" style="margin:calc(var(--u)*-1) 0 calc(var(--u)*2)">Linked jobs: ${esc(v.linkedJobs.map((l) => `${l.jobNo}${l.department ? ` (${l.department})` : ""}`).join(", "))}</div>` : ""}
 <table class="items"><thead><tr><th>#</th><th>Item</th><th class="r">Qty</th><th class="r">Unit price</th><th class="r hd">Discount</th><th class="r">Amount</th></tr></thead><tbody>${lines}</tbody></table>
 <div class="tot">${sums}<div class="grand"><span>Total</span><span>${lkr(I.total)}</span></div><div class="s"><span>Paid</span><span>${lkr(I.paidAmount)}</span></div><div class="s b ${I.balance > 0 ? "due" : ""}"><span>Balance</span><span>${lkr(I.balance)}</span></div></div>
 ${payHtml}${retHtml}
