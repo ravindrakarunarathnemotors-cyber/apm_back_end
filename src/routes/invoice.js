@@ -99,7 +99,14 @@ const DDL = [
   `ALTER TABLE public.invoice_payment ADD COLUMN IF NOT EXISTS due_date date`,
   `CREATE UNIQUE INDEX IF NOT EXISTS invoice_public_token_uq ON public.invoice (public_token) WHERE public_token IS NOT NULL`,
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS part_id integer, ADD COLUMN IF NOT EXISTS stock_loc integer`,
-  `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false`,   // the item was typed in by hand (repair item / spare part not from the lists)
+  `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false`,
+  `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS added_from_job integer`,   // the job (department) whose window added a manual line, when it is not the main job of the invoice
+  `ALTER TABLE IF EXISTS public.job_spare_part ADD COLUMN IF NOT EXISTS added_from_job integer`,   // the job (department) whose Extra Job Scope window ordered the item (the item itself belongs to the main job)
+  `ALTER TABLE IF EXISTS public.job_spare_quote ADD COLUMN IF NOT EXISTS added_from_job integer`,
+  `ALTER TABLE IF EXISTS public.job_spare_quote ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS qty integer NOT NULL DEFAULT 1`,   // a third party item requested in the Extra Job Scope window: priced by Inventory, charged on the invoice only
+  `CREATE TABLE IF NOT EXISTS public.extra_parts_pending (job_id integer PRIMARY KEY, items jsonb NOT NULL DEFAULT '[]'::jsonb, updated_at timestamptz NOT NULL DEFAULT now())`,   // spare part changes of the Extra Job Scope window that Inventory has not been told about yet
+  `ALTER TABLE IF EXISTS public.job_spare_part ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false`,   // an inventory item added in the Extra Job Scope window: not part of the Customer Approval estimate
+  `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS spare_key varchar(60)`,   // which job spare part line this item is (P<id> = job_spare_part, E<scope>:<item> = Extra Job Scope): shows whether Inventory issued it   // the item was typed in by hand (repair item / spare part not from the lists)
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS disc_mode varchar(7) NOT NULL DEFAULT 'AMOUNT', ADD COLUMN IF NOT EXISTS disc_value numeric(14,2) NOT NULL DEFAULT 0`,
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_buyer_tin varchar(40), ADD COLUMN IF NOT EXISTS tax_buyer_name text, ADD COLUMN IF NOT EXISTS tax_buyer_address text, ADD COLUMN IF NOT EXISTS tax_buyer_tel varchar(40), ADD COLUMN IF NOT EXISTS tax_odo varchar(30), ADD COLUMN IF NOT EXISTS tax_place text`,
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_no_kept varchar(20), ADD COLUMN IF NOT EXISTS plain_no_kept varchar(20)`,   // the numbers of both series an invoice has already used: switching VAT on / off again gives the same number back (no new number every time)   // the purchaser / supply details printed on the TAX invoice
@@ -229,7 +236,23 @@ const DDL = [
 (async () => {
   try { await new Promise((r) => setTimeout(r, 4000)); const ids = (await pool.query("SELECT DISTINCT invoice_id AS id FROM invoice_payment WHERE method = 'CREDIT' AND voided_at IS NULL")).rows; for (const x of ids) await recalc(pool, x.id); } catch (e) { console.error("credit recalc:", e.message); }
 })();
-(async () => { for (const q of DDL) { try { await pool.query(q); } catch (e) { console.error("invoice setup:", e.code, e.message); } } })();
+// "ALTER TABLE ... ADD COLUMN IF NOT EXISTS" needs an exclusive lock on the table even when the column is there. If a request is in the middle of a transaction on that table,
+// the ALTER waits and every other query on the table queues behind it (the invoice window never loads). So each statement waits for the lock only 3 s and is tried again later.
+(async () => {
+  const todo = [...DDL];
+  for (let round = 1; round <= 5 && todo.length; round += 1) {
+    const c = await pool.connect();
+    try {
+      await c.query("SET lock_timeout = '3s'");
+      for (let i = 0; i < todo.length;) {
+        try { await c.query(todo[i]); todo.splice(i, 1); }
+        catch (e) { if (e.code === "55P03") { i += 1; } else { console.error("invoice setup:", e.code, e.message); todo.splice(i, 1); } }   // 55P03 = lock timeout: try again in the next round
+      }
+    } finally { try { await c.query("RESET lock_timeout"); } catch (_) { /* ignore */ } c.release(); }
+    if (todo.length) await new Promise((r) => setTimeout(r, 5000 * round));
+  }
+  if (todo.length) console.error("invoice setup: could not apply", todo.length, "statement(s) (table busy). Restart the backend when no invoice is open.");
+})();
  
 // the file names of the routes differ between projects: the first one that exists is used (put the real file name first if it is another one)
 function loadSibling(names) {
@@ -266,6 +289,7 @@ const currentUserId = (req) => {
   const n = Number(req.user?.user_id ?? req.user?.id);
   return Number.isInteger(n) ? n : null;
 };
+const cleanSig = (v) => (typeof v === "string" && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(v) && v.length <= 300000 ? v : null);
 const clean = (v) => {
   if (v === undefined || v === null) return null;
   const s = String(v).trim();
@@ -282,6 +306,8 @@ const money = (v, max = 999999999) => {
  
 // the job whose invoice it is: a transferred (Wash / Detail) job uses the invoice of the job it came from
 // "s12" = the counter-sale invoice with id 12 (no job); a number = a job
+// the job whose window (department) the request came from: kept on what it adds, because the item itself is saved on the MAIN job of the invoice
+const addedFromJob = (req, root) => { const r = parseRef(req.params.id); return r && r.job && r.job !== root ? r.job : null; };
 const parseRef = (v) => { const m = /^s(\d+)$/.exec(String(v || "")); if (m) return { sale: Number(m[1]) }; const n = toInt(v); return Number.isInteger(n) ? { job: n } : null; };
 const saleErr = (status, message) => Object.assign(new Error(message), { status, expose: true });
 // ---- permissions: the permission rows of admin_uimenudata (perm_key) that a role has ticked (admin_role.privileges holds their ids).
@@ -309,20 +335,20 @@ async function audit(db, invoiceId, req, action, summary, details = null) {
 const fmtMoney = (n) => Number(n || 0).toLocaleString("en-LK", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtDisc = (mode, v) => (Number(v) > 0 ? (mode === "PERCENT" ? `${Number(v)}%` : `Rs. ${fmtMoney(v)}`) : "none");
 // the item leaves the stock (counter sale) / comes back (line removed): one movement in the stock ledger
-async function stockOut(db, { partId, qty, invoiceNo, userId }) {
+async function stockOut(db, { partId, qty, invoiceNo, userId, note = "Counter sale", jobId = null, locationId = null, technician = null, signature = null }) {
   const inv = loadSibling(["inventory.routes", "inventory", "Inventory"]);
-  const bal = await db.query("SELECT location_id AS loc, (qty_on_hand - qty_reserved)::float AS free FROM stock_balance WHERE part_id = $1 AND qty_on_hand - qty_reserved >= $2 ORDER BY qty_on_hand DESC LIMIT 1", [partId, qty]);
+  const bal = locationId ? await db.query("SELECT location_id AS loc FROM stock_balance WHERE part_id = $1 AND location_id = $3 AND qty_on_hand - qty_reserved >= $2", [partId, qty, locationId]) : await db.query("SELECT location_id AS loc, (qty_on_hand - qty_reserved)::float AS free FROM stock_balance WHERE part_id = $1 AND qty_on_hand - qty_reserved >= $2 ORDER BY qty_on_hand DESC LIMIT 1", [partId, qty]);
   if (!bal.rowCount) {
     const t = await db.query("SELECT COALESCE(SUM(qty_on_hand - qty_reserved), 0)::float AS free FROM stock_balance WHERE part_id = $1", [partId]);
     throw saleErr(400, `Not enough stock (available ${Math.max(0, t.rows[0].free)})`);
   }
-  await inv.postMovement(db, { partId, locationId: bal.rows[0].loc, type: "ISSUE", qty: -qty, refNo: invoiceNo, note: "Counter sale", userId });
+  await inv.postMovement(db, { partId, locationId: bal.rows[0].loc, type: "ISSUE", qty: -qty, refNo: invoiceNo, note, userId, jobId, technician, signature });
   return bal.rows[0].loc;
 }
-async function stockBack(db, { partId, qty, locationId, invoiceNo, userId }) {
+async function stockBack(db, { partId, qty, locationId, invoiceNo, userId, note = "Counter sale line removed", jobId = null }) {
   const inv = loadSibling(["inventory.routes", "inventory", "Inventory"]);
   const loc = locationId || (await db.query("SELECT id FROM stock_location WHERE is_active ORDER BY id LIMIT 1")).rows[0]?.id;
-  if (loc) await inv.postMovement(db, { partId, locationId: loc, type: "RETURN", qty, refNo: invoiceNo, note: "Counter sale line removed", userId });
+  if (loc) await inv.postMovement(db, { partId, locationId: loc, type: "RETURN", qty, refNo: invoiceNo, note, userId, jobId });
 }
 const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 const TOKENS = { YYYY: [4, "\\d{4}"], YY: [2, "\\d{2}"], MON: [3, "[A-Z]{3}"], MM: [2, "\\d{2}"] };
@@ -423,9 +449,9 @@ async function approvalLines(db, jobId) {
   const spct = Number(ctx.sparePercent ?? ctx.markupPercent) || 0;
   const adjS = (u, own) => Math.round((Number(u) || 0) * (100 + (own ?? spct))) / 100;                          // spare parts + quotations (own %)
   const out = [];
-  const add = (kind, description, qty, amount, manual = false) => { if (amount > 0) out.push({ kind, description: String(description).slice(0, 300), qty: Number(qty) || 1, amount: r2(amount), manual: Boolean(manual) }); };
+  const add = (kind, description, qty, amount, manual = false, spareKey = null) => { if (amount > 0) out.push({ kind, description: String(description).slice(0, 300), qty: Number(qty) || 1, amount: r2(amount), manual: Boolean(manual), spareKey }); };
   if (saved.includeSpareParts) {
-    for (const p of parts) add("PART", `${p.name}${p.brand ? ` (${p.brand})` : ""}`, p.qty, p.qty * adjS(p.unitPrice, p.markupPercent), p.manual);
+    for (const p of parts) add("PART", `${p.name}${p.brand ? ` (${p.brand})` : ""}`, p.qty, p.qty * adjS(p.unitPrice, p.markupPercent), p.manual, Number.isInteger(Number(p.id)) && p.id !== null && p.id !== "" ? `P${Number(p.id)}` : null);
     for (const q of quotes || ctx.quotes) add("QUOTE", `${q.description} (third party)`, 1, adjS(q.quotedPrice));
   }
   if (saved.includeLabour) for (const l of labour) add("LABOUR", l.description, l.qty || 1, (l.qty || 1) * adjU(l.unitPrice ?? l.amount, l.markupPercent), l.manual);
@@ -439,11 +465,21 @@ async function approvalLines(db, jobId) {
   return { lines: out, completed: Boolean(saved.completedAt) };
 }
  
+let fromInvoiceCol = false;
+async function ensureFromInvoiceCol() {
+  if (fromInvoiceCol) return true;
+  try {
+    await pool.query("ALTER TABLE public.job_spare_part ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false");
+    await pool.query("ALTER TABLE public.job_spare_quote ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS qty integer NOT NULL DEFAULT 1");
+    fromInvoiceCol = true;
+  } catch (e) { console.error("from_invoice column:", e.code, e.message); }
+  return fromInvoiceCol;
+}
 // the approved Extra Job Scope lines (the scope was completed with a customer decision)
 async function extraLines(db, jobId) {
   const pctRow = await db.query("SELECT COALESCE(price_markup_percent, 0)::float AS p, COALESCE(spare_markup_percent, price_markup_percent, 0)::float AS sp FROM job WHERE id = $1", [jobId]).catch(() => ({ rows: [] }));
   const jobPct = pctRow.rows[0]?.p || 0, jobSparePct = pctRow.rows[0]?.sp ?? jobPct;
-  const rows = await db.query("SELECT seq, data FROM job_extra_scope WHERE job_id = $1 AND status IN ('APPROVED', 'PARTIAL') ORDER BY seq", [jobId]).catch(() => ({ rows: [] }));
+  const rows = await db.query("SELECT id, seq, data FROM job_extra_scope WHERE job_id = $1 AND status IN ('APPROVED', 'PARTIAL') ORDER BY seq", [jobId]).catch(() => ({ rows: [] }));
   const out = [];
   for (const row of rows.rows) {
     const d = row.data || {};
@@ -452,9 +488,18 @@ async function extraLines(db, jobId) {
     const sparePct = d.sparePercent ?? (d.markupPercent != null ? d.markupPercent : jobSparePct);  // spare parts + quotations
     const adjS = (u, own) => Math.round((Number(u) || 0) * (100 + (own ?? sparePct))) / 100;
     const agreed = (x) => d.decision !== "PARTIAL" || (d.agreedScope || []).includes(x.id);
-    for (const x of d.labour || []) if (agreed(x)) out.push({ kind: "LABOUR", description: `Extra: ${x.label || x.description || "Repair"}`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adj(x.amount, x.markupPercent)) });
-    for (const x of d.parts || []) if (!(d.partsBy === "CLIENT" && ((d.clientParts || []).includes(x.id) || (d.unusedParts || []).includes(x.id)))) out.push({ kind: "PART", description: `Extra: ${x.name}${x.brand ? ` (${x.brand})` : ""}`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adjS(x.unitPrice, x.markupPercent)), manual: !x.partId });
-    for (const x of d.quotes || []) if (!(d.partsBy === "CLIENT" && ((d.clientParts || []).includes(x.id) || (d.unusedParts || []).includes(x.id)))) out.push({ kind: "QUOTE", description: `Extra: ${x.description} (third party)`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adjS(x.price, x.markupPercent)) });
+    for (const x of d.labour || []) if (agreed(x)) out.push({ kind: "LABOUR", description: `Extra: ${x.label || x.description || "Repair"}`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adj(x.amount, x.markupPercent)), spareKey: x.id != null ? `EL${row.id}:${x.id}` : null });
+    for (const x of d.parts || []) if (!(d.partsBy === "CLIENT" && ((d.clientParts || []).includes(x.id) || (d.unusedParts || []).includes(x.id)))) out.push({ kind: "PART", description: `Extra: ${x.name}${x.brand ? ` (${x.brand})` : ""}`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adjS(x.unitPrice, x.markupPercent)), manual: !x.partId, spareKey: x.partId && x.id != null ? `E${row.id}:${x.id}` : null });
+    for (const x of d.quotes || []) if (!(d.partsBy === "CLIENT" && ((d.clientParts || []).includes(x.id) || (d.unusedParts || []).includes(x.id)))) out.push({ kind: "QUOTE", description: `Extra: ${x.description} (third party)`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adjS(x.price, x.markupPercent)), spareKey: x.id != null ? `EQ${row.id}:${x.id}` : null });
+  }
+  // the inventory items added in the Extra Job Scope window: ordered from Inventory, charged on the invoice only (not in the Customer Approval estimate)
+  if (await ensureFromInvoiceCol()) {
+    const adjW = (u, own) => Math.round((Number(u) || 0) * (100 + (own ?? jobSparePct))) / 100;
+    const ws = await db.query("SELECT id, name, brand, qty::float AS qty, unit_price::float AS price, markup_percent::float AS own FROM job_spare_part WHERE job_id = $1 AND from_invoice AND qty > 0 ORDER BY id", [jobId]).catch(() => ({ rows: [] }));
+    for (const x of ws.rows) out.push({ kind: "PART", description: `${x.name}${x.brand ? ` (${x.brand})` : ""}`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adjW(x.price, x.own)), spareKey: `P${x.id}` });
+    // third party items requested in the window: on the invoice when Inventory has entered the price
+    const wq = await db.query("SELECT id, description, qty, quoted_price::float AS price FROM job_spare_quote WHERE job_id = $1 AND from_invoice AND status = 'QUOTED' AND quoted_price > 0 ORDER BY id", [jobId]).catch(() => ({ rows: [] }));
+    for (const x of wq.rows) out.push({ kind: "QUOTE", description: `${x.description} (third party)`.slice(0, 300), qty: x.qty || 1, amount: r2((x.qty || 1) * adjW(x.price)), spareKey: `Q${x.id}` });
   }
   return out.filter((l) => l.amount > 0);
 }
@@ -472,8 +517,8 @@ async function replaceLines(db, invoiceId, source, lines) {
     const occ = (seen.get(base) || 0) + 1; seen.set(base, occ);
     const key = `${base}|${occ}`, d = keep.get(key);
     if (gone.has(key)) continue;
-    await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, line_key, disc_mode, disc_value, is_manual) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-      [invoiceId, source, l.kind, l.description, l.qty, r2(l.amount / (l.qty || 1)), l.amount, n, key, d ? d.disc_mode : "AMOUNT", d ? d.v : 0, Boolean(l.manual)]);
+    await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, line_key, disc_mode, disc_value, is_manual, spare_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+      [invoiceId, source, l.kind, l.description, l.qty, r2(l.amount / (l.qty || 1)), l.amount, n, key, d ? d.disc_mode : "AMOUNT", d ? d.v : 0, Boolean(l.manual), l.spareKey || null]);
   }
 }
  
@@ -552,8 +597,23 @@ async function view(db, rootId, saleId = null) {
   if (!inv) return null;
   const [lines, pays, cfg, company, returns, linkedJobs] = await Promise.all([
     db.query(`SELECT id, source, kind, description, qty::float AS qty, unit_price::float AS "unitPrice", amount::float AS amount, part_id AS "partId", COALESCE(is_manual, false) AS "isManual",
-                     disc_mode AS "discMode", disc_value::float AS "discValue", disc_amount::float AS "discAmount", (amount - disc_amount)::float AS net,
-                     COALESCE((SELECT SUM(rl.qty) FROM sales_return_line rl WHERE rl.invoice_line_id = invoice_line.id), 0)::float AS "returnedQty" FROM invoice_line WHERE invoice_id = $1 ORDER BY sort_order, id`, [inv.id]),
+                     ((source = 'MANUAL' AND part_id IS NULL) OR (source = 'APPROVAL' AND kind = 'LABOUR') OR COALESCE(spare_key, '') ~ '^(P[0-9]+|Q[0-9]+|E[0-9]+:.+|E[LQ][0-9]+:.+)$') AS "editQty",
+                     disc_mode AS "discMode", disc_value::float AS "discValue", disc_amount::float AS "discAmount", (amount - disc_amount)::float AS net, spare_key AS "spareKey", sort_order AS "sortOrder",
+                     -- the department that added the line: the linked job of a W / D / L / X line, the job that owns the spare part / quote / Extra Job Scope item, else the job of the invoice
+                     (SELECT d.name FROM job jj JOIN department d ON d.id = jj.department_id WHERE jj.id = COALESCE(
+                        CASE WHEN invoice_line.source ~ '^[WDLX][0-9]+$' THEN substr(invoice_line.source, 2)::int END,
+                        CASE WHEN invoice_line.spare_key ~ '^P[0-9]+$' THEN (SELECT COALESCE(sp.added_from_job, sp.job_id) FROM job_spare_part sp WHERE sp.id = substr(invoice_line.spare_key, 2)::int) END,
+                        CASE WHEN invoice_line.spare_key ~ '^Q[0-9]+$' THEN (SELECT COALESCE(sq.added_from_job, sq.job_id) FROM job_spare_quote sq WHERE sq.id = substr(invoice_line.spare_key, 2)::int) END,
+                        CASE WHEN invoice_line.spare_key ~ '^E[0-9]+:' THEN (SELECT es.job_id FROM job_extra_scope es WHERE es.id = split_part(substr(invoice_line.spare_key, 2), ':', 1)::int) END,
+                        invoice_line.added_from_job,
+                        (SELECT iv.job_id FROM invoice iv WHERE iv.id = invoice_line.invoice_id))) AS "deptName",
+                     COALESCE((SELECT SUM(rl.qty) FROM sales_return_line rl WHERE rl.invoice_line_id = invoice_line.id), 0)::float AS "returnedQty",
+                     -- a spare part of the job's list (not typed in by hand, not added on the invoice): has Inventory issued it to the job?
+                     (SELECT json_build_object('qty', s.qty::float, 'issued', (s.issued_qty - s.returned_qty)::float) FROM job_spare_part s
+                       WHERE invoice_line.kind = 'PART' AND invoice_line.part_id IS NULL AND s.part_id IS NOT NULL AND invoice_line.spare_key IS NOT NULL AND (
+                             s.id = CASE WHEN invoice_line.spare_key ~ '^P[0-9]+$' THEN substr(invoice_line.spare_key, 2)::int END
+                          OR (invoice_line.spare_key ~ '^E[0-9]+:' AND s.extra_scope_id = CASE WHEN invoice_line.spare_key ~ '^E[0-9]+:' THEN split_part(substr(invoice_line.spare_key, 2), ':', 1)::int END AND s.extra_item_id = split_part(invoice_line.spare_key, ':', 2))) LIMIT 1) AS stock
+              FROM invoice_line WHERE invoice_id = $1 ORDER BY sort_order, id`, [inv.id]),
     db.query(`SELECT p.id, p.amount::float AS amount, p.method, COALESCE(p.reference, '') AS reference, COALESCE(p.note, '') AS note, to_char(p.paid_at, 'YYYY-MM-DD') AS "paidAt", p.voided_at AS "voidedAt", p.tendered::float AS tendered, to_char(p.due_date, 'YYYY-MM-DD') AS "dueDate",
                      trim(concat(u.first_name, ' ', u.last_name)) AS "receivedByName",
                      ch.id AS "chequeId", ch.status AS "chequeStatus", ch.bank_name AS "chequeBank", to_char(ch.cheque_date, 'YYYY-MM-DD') AS "chequeDate", ch.drawer_name AS "chequeDrawer", ch.return_reason AS "chequeReturnReason"
@@ -574,7 +634,10 @@ async function view(db, rootId, saleId = null) {
   const custAddr = tdr.cid ? (await db.query("SELECT NULLIF(btrim(address), '') AS a FROM customer WHERE id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0]?.a : null;   // the address typed at the customer registration
   const removedLines = (await db.query("SELECT COUNT(*)::int AS n FROM invoice_line_removed WHERE invoice_id = $1", [inv.id]).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n;   // estimate items taken off this invoice
   const taxDetails = { buyerTin: tdr.buyerTin ?? prof.tin ?? "", buyerName: tdr.buyerName ?? "", buyerAddress: tdr.buyerAddress ?? custAddr ?? prof.address ?? "", buyerTel: tdr.buyerTel ?? "", odo: tdr.odo ?? "", place: tdr.place ?? "" };
-  return { invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent, linkedJobs };
+  const adjust = rootId && !saleId ? await adjustOf(db, rootId, lines.rows).catch((e) => { console.error("adjust info:", e.code, e.message); return null; }) : null;
+  const partsPending = rootId && !saleId ? collapsePending((await db.query("SELECT items FROM extra_parts_pending WHERE job_id = $1", [rootId]).catch(() => ({ rows: [] }))).rows[0]?.items) : [];
+  const quotesPending = rootId && !saleId ? (await db.query("SELECT id, description, photo_url AS \"photoUrl\", qty, status FROM job_spare_quote WHERE job_id = $1 AND from_invoice AND status <> 'QUOTED' ORDER BY id", [rootId]).catch(() => ({ rows: [] }))).rows : [];
+  return { adjust, partsPending, quotesPending, invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent, linkedJobs };
 }
  
 // GET /jobs/:id  -> the invoice of the job (created / refreshed when needed). 404 + { exists: false } before the Customer Approval is completed
@@ -684,6 +747,7 @@ async function jobSignature(root) {
               (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_extra_scope x WHERE x.job_id = ANY($2::int[])) AS b,
               (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_spare_part x WHERE x.job_id = ANY($2::int[])) AS c,
               (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_repair_item x WHERE x.job_id = ANY($2::int[])) AS d,
+              (SELECT md5(COALESCE(string_agg(x::text, ',' ORDER BY x.id), '')) FROM job_spare_quote x WHERE x.job_id = ANY($2::int[])) AS g,
               (SELECT price_markup_percent::text || '/' || COALESCE(spare_markup_percent::text, '-') FROM job WHERE id = $1) AS e,
               (SELECT COUNT(*) FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id WHERE i.job_id = $1) AS f`, [root, ids]);
     return JSON.stringify(r.rows[0]);
@@ -767,6 +831,7 @@ router.get("/jobs/:id", authenticateToken, async (req, res) => {
 });
  
 async function withInvoice(req, res, fn) {
+  await ensureFromInvoiceCol();
   const ref = parseRef(req.params.id);
   if (!ref) return res.status(400).json({ message: "Invalid job" });
   const root = ref.job ? await rootJobId(pool, ref.job).catch(() => null) : null;
@@ -863,13 +928,327 @@ router.put("/jobs/:id", authenticateToken, (req, res) => withInvoice(req, res, a
   return null;
 }));
  
-// POST /jobs/:id/lines  { description, qty, unitPrice }   (a manual line)
-router.post("/jobs/:id/lines", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv) => {
+// ---- editing the items of a job invoice from the invoice window (quantity, new inventory item -> order to Inventory) ----
+// An open invoice only: not cancelled, nothing paid, nothing returned.
+function openError(inv) {
+  if (inv.status === "CANCELLED") return "The invoice is cancelled";
+  if (inv.status === "PAID" || inv.paid > 0) return "The invoice already has a payment, so its items are locked. Void the payment first to change them.";
+  if (inv.returned > 0) return "This invoice has returned items and can no longer be edited";
+  return null;
+}
+// the lines that come from the job (approved estimate, Extra Job Scopes) are rebuilt at once, so a change on a job spare part / Extra Job Scope shows on the invoice immediately
+async function refreshJobLines(db, inv, root) {
+  const [pre, extra] = await Promise.all([approvalLines(db, root), extraLines(db, root)]);
+  if (pre?.completed) await replaceLines(db, inv.id, "APPROVAL", pre.lines);
+  await replaceLines(db, inv.id, "EXTRA", extra);
+}
+// ---- Inventory is told when the spare parts of a job change in the Extra Job Scope window (button, or automatically when the window is closed)
+async function noteParts(db, root, desc, text) {
+  if (!root) return;
+  await db.query("INSERT INTO extra_parts_pending (job_id, items) VALUES ($1, jsonb_build_array(jsonb_build_object('d', $2::text, 't', $3::text))) ON CONFLICT (job_id) DO UPDATE SET items = extra_parts_pending.items || EXCLUDED.items, updated_at = now()", [root, String(desc).slice(0, 200), String(text).slice(0, 250)]).catch((e) => console.error("note parts:", e.code, e.message));
+}
+const collapsePending = (items) => { const m = new Map(); for (const x of Array.isArray(items) ? items : []) m.set(x.d, x.t); return [...m.values()]; };
+let pushFn;
+function pushService() {
+  if (pushFn !== undefined) return pushFn;
+  pushFn = null;
+  const fsx = require("node:fs"), pathx = require("node:path");
+  let found = ["push.routes", "push", "pushRoutes", "push.route", "push_routes", "notification.routes", "notifications"].map((n) => `./${n}`);
+  try { found = found.concat(fsx.readdirSync(__dirname).filter((x) => /^push.*\.js$/i.test(x) && x !== pathx.basename(__filename)).map((x) => `./${x}`)); } catch (_) { /* ignore */ }
+  for (const pth of found) {
+    try { const m = require(pth); if (typeof m?.sendPushToUser === "function") { pushFn = m.sendPushToUser; break; } }
+    catch (e) { if (e.code !== "MODULE_NOT_FOUND" || !String(e.message).includes(pth.replace("./", ""))) console.error(`push file ${pth}:`, e.message); }
+  }
+  return pushFn;
+}
+// push to every user whose role has the Inventory / spare parts page (same lookup as the Drying Area request) + the toast event the Inventory screens poll
+async function notifyInventory(job, lines) {
+  // the title says WHAT changed and for which vehicle / job, so the notifications can be told apart in the list (the body is cut short there)
+  const kinds = new Set(lines.map((t) => (/^Added/i.test(t) ? "Parts added" : /^Removed/i.test(t) ? "Parts removed" : /^Quantity/i.test(t) ? "Quantity changed" : /^Third party/i.test(t) ? "Third party request" : "Parts changed")));
+  const title = `${kinds.size === 1 ? [...kinds][0] : "Parts changed"} · ${job.regNo || "-"} · ${job.jobNo}`;
+  const body = `${lines.join("; ")} (Extra Job Scope)`.slice(0, 600);
+  await pool.query("INSERT INTO drying_request_event (job_id, job_no, reg_no, body, updated) VALUES ($1, $2, $3, $4, true)", [job.id, job.jobNo, job.regNo, body]).catch((e) => console.error("inventory toast event:", e.code, e.message));
+  const send = pushService();
+  if (!send) { console.error("inventory push: the push file (exports sendPushToUser) was not found in this folder"); return 0; }
+  const envIds = String(process.env.STORES_PUSH_MENU_IDS || "").split(",").map((x) => x.trim()).filter((x) => /^\d+$/.test(x) && Number(x) > 0).map(Number);
+  const menu = envIds.length
+    ? await pool.query("SELECT id, route FROM admin_uimenudata WHERE id = ANY($1::int[])", [envIds])
+    : await pool.query(`SELECT id, route FROM admin_uimenudata WHERE status <> 'permission' AND route IS NOT NULL AND route NOT IN ('#', '') AND (route ILIKE '/inventory%' OR route ILIKE '/spare-parts%') ORDER BY (route ILIKE '/inventory%') DESC, id`);
+  if (menu.rowCount === 0) { console.error("[inventory push] no Inventory menu found (set STORES_PUSH_MENU_IDS in .env): nobody was notified"); return 0; }
+  const users = await pool.query(`SELECT DISTINCT u.id FROM admin_user u JOIN admin_role r ON r.id = u.role_id WHERE r.privileges::text[] && $1::text[] AND COALESCE(r.status, 'active') = 'active'`, [menu.rows.map((m) => String(m.id))]);
+  const base = process.env.STORES_PUSH_URL || menu.rows.find((m) => m.route)?.route || "/inventory";
+  const url = `${base}${base.includes("?") ? "&" : "?"}tab=jobcards&sub=orders&job=${job.id}`;
+  let n = 0;
+  for (const u of users.rows) { try { await send(u.id, { title, body, url, tag: `extra-parts-${job.id}` }); n += 1; } catch (e) { console.error("inventory push:", e.message); } }
+  return n;
+}
+// POST /jobs/:id/notify-inventory   sends the pending spare part changes of this job to Inventory (nothing pending = nothing sent)
+router.post("/jobs/:id/notify-inventory", authenticateToken, async (req, res) => {
+  try {
+    const ref = parseRef(req.params.id);
+    const root = ref && ref.job ? await rootJobId(pool, ref.job) : null;
+    if (!root) return res.status(400).json({ message: "Invalid job" });
+    const got = (await pool.query("DELETE FROM extra_parts_pending WHERE job_id = $1 RETURNING items", [root])).rows[0];
+    const lines = collapsePending(got?.items);
+    if (!lines.length) return res.json({ ok: true, sent: 0, changes: 0 });
+    const job = (await pool.query("SELECT id, job_no AS \"jobNo\", reg_no AS \"regNo\" FROM job WHERE id = $1", [root])).rows[0];
+    const sent = await notifyInventory(job, lines).catch((e) => { console.error("notify inventory:", e.message); return 0; });
+    return res.json({ ok: true, sent, changes: lines.length });
+  } catch (e) { console.error("notify inventory:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// an inventory item added on the invoice is an ORDER for Inventory & Spare Parts: a spare part line of the job (Spare part orders > Needs action).
+// The stock goes down only when Inventory issues it to the job.
+async function orderPartToJob(db, inv, root, req, partId, qty, unitIn) {
+  const p = (await db.query("SELECT id, name, brand, quality, price::float AS price FROM spare_part WHERE id = $1 AND is_active", [partId])).rows[0];
+  if (!p) return { error: "Item not found" };
+  const unit = unitIn === undefined || unitIn === null || unitIn === "" ? p.price : money(unitIn);
+  if (Number.isNaN(unit) || !(unit > 0)) return { error: "Enter the price" };
+  const avail = Number((await db.query("SELECT COALESCE(SUM(qty_on_hand - qty_reserved), 0)::float AS a FROM stock_balance WHERE part_id = $1", [partId])).rows[0].a) || 0;
+  await db.query("INSERT INTO job_spare_part (job_id, part_id, name, brand, quality, qty, unit_price, price_source, stock_status, created_by, from_invoice, added_from_job) VALUES ($1, $2, $3, $4, $5, $6, $7, 'CATALOG', $8, $9, true, $10)",
+    [root, p.id, p.name, p.brand, p.quality, qty, unit, avail > 0 ? "IN_STOCK" : "OUT_OF_STOCK", currentUserId(req), addedFromJob(req, root)]);
+  await db.query("INSERT INTO job_spare_parts (job_id, saved_by) VALUES ($1, $2) ON CONFLICT (job_id) DO NOTHING", [root, currentUserId(req)]);
+  await db.query("UPDATE job_spare_parts SET logistics_updated_at = COALESCE(logistics_updated_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE job_id = $1", [root]);
+  await noteParts(db, root, p.name, `Added ${p.name}${p.brand ? ` (${p.brand})` : ""} x ${qty}`);
+  await audit(db, inv.id, req, "ITEM_ADD", `Item ordered from Inventory: ${p.name} x ${qty} @ Rs. ${fmtMoney(unit)}`, { partId: p.id, qty, unit, order: true });
+  return null;
+}
+// the item of an Extra Job Scope (data.parts / data.labour / data.quotes) is changed with the invoice line
+async function setExtraItemQty(db, scopeId, list, itemId, qty) {
+  const row = (await db.query("SELECT data FROM job_extra_scope WHERE id = $1 FOR UPDATE", [scopeId])).rows[0];
+  const d = row?.data;
+  if (!d || !Array.isArray(d[list])) return false;
+  let hit = false;
+  d[list] = d[list].map((x) => (String(x.id) === String(itemId) ? (hit = true, { ...x, qty }) : x));
+  if (hit) await db.query("UPDATE job_extra_scope SET data = $2::jsonb WHERE id = $1", [scopeId, JSON.stringify(d)]);
+  return hit;
+}
+async function setJobPartQty(db, where, args, qty) {
+  const rows = (await db.query(`SELECT id, issued_qty::float AS issued, returned_qty::float AS returned, reserved_qty::float AS reserved FROM job_spare_part WHERE ${where} FOR UPDATE`, args)).rows;
+  for (const s of rows) {
+    const net = s.issued - s.returned;
+    if (qty < net - 0.001) return { error: `${net} is already issued to the job. Return ${r2(net - qty)} to stock first (Inventory > Return to stock) to make the quantity ${qty}.` };
+    if (qty < s.reserved - 0.001) return { error: `${s.reserved} is reserved for the job. Release the reservation first.` };
+  }
+  for (const s of rows) await db.query("UPDATE job_spare_part SET qty = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [s.id, qty]);
+  return null;
+}
+
+// ---- price adjustment (markup %): the job's % (repairs / spare parts) and the % of one item, as set in Customer Approval and the Extra Job Scope
+const pctIn = (v) => { if (v === null || v === undefined || String(v).trim() === "") return null; const n = Number(v); return Number.isFinite(n) && n > -100 && n <= 1000 ? Math.round(n * 100) / 100 : NaN; };
+async function jobPcts(db, root) {
+  const r = (await db.query("SELECT COALESCE(price_markup_percent, 0)::float AS p, COALESCE(spare_markup_percent, price_markup_percent, 0)::float AS sp FROM job WHERE id = $1", [root])).rows[0];
+  return { repair: r?.p || 0, spare: r?.sp ?? r?.p ?? 0 };
+}
+// the repair item of the job (job_repair_item) behind an approved LABOUR line: matched by description, n-th line with that description = n-th item
+async function repairItemFor(db, root, inv, line) {
+  const same = (await db.query("SELECT id FROM invoice_line WHERE invoice_id = $1 AND source = 'APPROVAL' AND kind = 'LABOUR' AND description = $2 ORDER BY sort_order, id", [inv, line.description])).rows.map((x) => x.id);
+  const n = same.indexOf(line.id);
+  if (n < 0) return null;
+  const items = (await db.query("SELECT id, markup_percent::float AS own FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' AND description = $2 ORDER BY id", [root, line.description])).rows;
+  return items[n] || null;
+}
+// where is the % of this invoice line kept?  { table: "spare"|"repair"|"scope", id, list, item, own, def }
+async function adjustTarget(db, root, inv, line, pcts, scopeCache = new Map()) {
+  const key = String(line.spareKey ?? line.spare_key ?? ""), m1 = /^P(\d+)$/.exec(key), m2 = /^E(\d+):(.+)$/.exec(key), m3 = /^E([LQ])(\d+):(.+)$/.exec(key);
+  const scope = async (id) => { if (!scopeCache.has(id)) scopeCache.set(id, (await db.query("SELECT data FROM job_extra_scope WHERE id = $1", [id])).rows[0]?.data || {}); return scopeCache.get(id); };
+  const sparePctOf = (d) => d.sparePercent ?? (d.markupPercent != null ? d.markupPercent : pcts.spare);
+  if (m1) { const r = (await db.query("SELECT markup_percent::float AS own FROM job_spare_part WHERE id = $1 AND job_id = $2", [Number(m1[1]), root])).rows[0]; return r ? { table: "spare", id: Number(m1[1]), own: r.own, def: pcts.spare } : null; }
+  if (m2) { const d = await scope(Number(m2[1])); const x = (d.parts || []).find((y) => String(y.id) === m2[2]); return x ? { table: "scope", id: Number(m2[1]), list: "parts", item: m2[2], own: x.markupPercent ?? null, def: sparePctOf(d) } : null; }
+  if (m3) { const d = await scope(Number(m3[2])); const list = m3[1] === "L" ? "labour" : "quotes"; const x = (d[list] || []).find((y) => String(y.id) === m3[3]); return x ? { table: "scope", id: Number(m3[2]), list, item: m3[3], own: x.markupPercent ?? null, def: list === "labour" ? (d.markupPercent ?? pcts.repair) : sparePctOf(d) } : null; }
+  if (line.source === "APPROVAL" && line.kind === "LABOUR") { const it = await repairItemFor(db, root, inv, line); return it ? { table: "repair", id: it.id, own: it.own, def: pcts.repair } : null; }
+  return null;
+}
+async function adjustOf(db, root, lines) {
+  const pcts = await jobPcts(db, root);
+  const inv = (await db.query("SELECT id FROM invoice WHERE job_id = $1", [root])).rows[0]?.id;
+  const out = {}, cache = new Map();
+  for (const l of lines) {
+    if (l.source === "MANUAL" || l.kind === "WASH" || l.kind === "WARRANTY") continue;
+    const t = await adjustTarget(db, root, inv, l, pcts, cache).catch(() => null);
+    if (t) out[l.id] = { own: t.own, pct: t.own ?? t.def };
+  }
+  return { repairPct: pcts.repair, sparePct: pcts.spare, lines: out };
+}
+
+// an item of the job is removed from the invoice (Extra work window): an Extra Job Scope item leaves the scope, a spare part line that Inventory has not issued / reserved leaves the job's spare part orders
+async function removeExtraItem(db, scopeId, list, itemId) {
+  const row = (await db.query("SELECT data FROM job_extra_scope WHERE id = $1 FOR UPDATE", [scopeId])).rows[0];
+  const d = row?.data;
+  if (!d || !Array.isArray(d[list])) return false;
+  const left = d[list].filter((x) => String(x.id) !== String(itemId));
+  if (left.length === d[list].length) return false;
+  d[list] = left;
+  await db.query("UPDATE job_extra_scope SET data = $2::jsonb WHERE id = $1", [scopeId, JSON.stringify(d)]);
+  return true;
+}
+async function removeJobPartRows(db, where, args) {
+  const rows = (await db.query(`SELECT id, extra_scope_id AS scope, extra_item_id AS item, issued_qty::float AS issued, returned_qty::float AS returned, reserved_qty::float AS reserved FROM job_spare_part WHERE ${where} FOR UPDATE`, args)).rows;
+  for (const s of rows) {
+    if (s.issued - s.returned > 0.001) return { error: "This spare part is already issued from inventory. Return it to stock first (Inventory > Return to stock) to remove it." };
+    if (s.reserved > 0.001) return { error: "This spare part is reserved by Inventory. Release the reservation first (Inventory > Spare part orders) to remove it." };
+  }
+  for (const s of rows) {
+    if (s.issued > 0) await db.query("UPDATE job_spare_part SET qty = 0, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [s.id]);   // it was issued and fully returned: the history stays
+    else await db.query("DELETE FROM job_spare_part WHERE id = $1", [s.id]);
+    if (s.scope && s.item) await removeExtraItem(db, s.scope, "parts", s.item);
+  }
+  return null;
+}
+// returns undefined when the line is not one of these (the normal estimate rules apply), null when removed, or { error }
+async function removeJobItem(db, inv, root, req, line) {
+  const key = String(line.spare_key || "");
+  let m, r;
+  if ((m = /^P(\d+)$/.exec(key))) r = await removeJobPartRows(db, "id = $1 AND job_id = $2", [Number(m[1]), root]);
+  else if ((m = /^E(\d+):(.+)$/.exec(key))) {
+    r = await removeJobPartRows(db, "extra_scope_id = $1 AND extra_item_id = $2", [Number(m[1]), m[2]]);
+    if (!r) await removeExtraItem(db, Number(m[1]), "parts", m[2]);
+  } else if ((m = /^E([LQ])(\d+):(.+)$/.exec(key))) {
+    if (!(await removeExtraItem(db, Number(m[2]), m[1] === "L" ? "labour" : "quotes", m[3]))) r = { error: "The Extra Job Scope item was not found" };
+  } else if ((m = /^Q(\d+)$/.exec(key))) {
+    await db.query("DELETE FROM job_spare_quote WHERE id = $1 AND job_id = $2 AND from_invoice", [Number(m[1]), root]);
+  } else return undefined;
+  if (r) return r;
+  const kept = (m = /^P(\d+)$/.exec(key)) && (await db.query("SELECT 1 FROM job_spare_part WHERE id = $1", [Number(m[1])])).rowCount;   // an issued and fully returned line stays in the job: remember the removal so it does not come back
+  if (kept && line.line_key) await db.query("INSERT INTO invoice_line_removed (invoice_id, line_key, description, amount, reason, removed_by) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (invoice_id, line_key) DO NOTHING", [inv.id, line.line_key, line.description, line.amount, line.reason || "Removed in the Extra work window", currentUserId(req)]);
+  await db.query("DELETE FROM invoice_line WHERE id = $1 AND invoice_id = $2", [line.id, inv.id]);
+  await refreshJobLines(db, inv, root);
+  if (/^(P[0-9]+|Q[0-9]+|E[0-9]+:.+)$/.test(key)) await noteParts(db, root, line.description, `Removed ${line.description}`);
+  await audit(db, inv.id, req, "ITEM_REMOVE", `${line.reason ? "Estimate item" : "Item"} removed: ${line.description} (Rs. ${fmtMoney(line.amount)})${line.reason ? `. Reason: ${line.reason}` : ""}`, { description: line.description, amount: line.amount, spareKey: key, reason: line.reason || null });
+  return null;
+}
+
+// POST /jobs/:id/quotes  { description, photoUrl?, qty }   a THIRD PARTY item: Inventory is asked for a price (Inventory > Quotes); the item is on the invoice when the price comes
+router.post("/jobs/:id/quotes", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only a job invoice can have third party items" };
+  { const e = openError(inv); if (e) return { error: e }; }
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "add invoice items"); if (d) return d; }
+  const description = clean(req.body?.description)?.slice(0, 1000), photo = clean(req.body?.photoUrl)?.slice(0, 500) || null, qty = Math.round(Number(req.body?.qty ?? 1));
+  if (!description || description.length < 2) return { error: "Describe the item" };
+  if (!(qty >= 1 && qty <= 9999)) return { error: "Invalid quantity" };
+  await db.query("INSERT INTO job_spare_quote (job_id, photo_url, description, status, created_by, from_invoice, qty, added_from_job) VALUES ($1, $2, $3, 'SENT', $4, true, $5, $6)", [root, photo, description, currentUserId(req), qty, addedFromJob(req, root)]);
+  await db.query("INSERT INTO job_spare_parts (job_id, saved_by) VALUES ($1, $2) ON CONFLICT (job_id) DO NOTHING", [root, currentUserId(req)]);
+  await noteParts(db, root, description, `Third party quotation requested: ${description} x ${qty}`);
+  await audit(db, inv.id, req, "ITEM_ADD", `Third party item requested: ${description} x ${qty}`, { description, qty, thirdParty: true });
+  return null;
+}));
+// DELETE /jobs/:id/quotes/:qid   cancels a third party request that has no price yet
+router.delete("/jobs/:id/quotes/:qid", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only a job invoice can have third party items" };
+  { const e = openError(inv); if (e) return { error: e }; }
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "remove invoice items"); if (d) return d; }
+  const qid = toInt(req.params.qid);
+  if (!Number.isInteger(qid)) return { error: "Invalid item" };
+  const r = await db.query("DELETE FROM job_spare_quote WHERE id = $1 AND job_id = $2 AND from_invoice AND status <> 'QUOTED' RETURNING description", [qid, root]);
+  if (!r.rowCount) return { error: "This request already has a price. Remove it from the items list." };
+  await noteParts(db, root, r.rows[0].description, `Third party request cancelled: ${r.rows[0].description}`);
+  await audit(db, inv.id, req, "ITEM_REMOVE", `Third party request cancelled: ${r.rows[0].description}`, { thirdParty: true });
+  return null;
+}));
+
+// The invoice lines of a job are rebuilt in the background when the job changes (new ids): a screen that still holds the old id sends a hint (spare key / description) and the line is found again
+async function resolveLineId(db, invId, lid, hint) {
+  if ((await db.query("SELECT 1 FROM invoice_line WHERE id = $1 AND invoice_id = $2", [lid, invId])).rowCount) return lid;
+  const key = clean(hint?.key)?.slice(0, 60), desc = clean(hint?.description)?.slice(0, 300), kind = clean(hint?.kind)?.slice(0, 20);
+  let r = null;
+  if (key) r = await db.query("SELECT id FROM invoice_line WHERE invoice_id = $1 AND spare_key = $2 ORDER BY id LIMIT 1", [invId, key]);
+  if ((!r || !r.rowCount) && desc) r = await db.query("SELECT id FROM invoice_line WHERE invoice_id = $1 AND description = $2 AND ($3::text IS NULL OR kind = $3) ORDER BY id LIMIT 1", [invId, desc, kind || null]);
+  return r && r.rowCount ? r.rows[0].id : lid;
+}
+const LINE_GONE = "This item was just refreshed or already removed. The list has been reloaded: please check it and try again.";
+
+// PUT /jobs/:id/lines/:lid/adjust  { percent }   the price adjustment (%) of ONE item (empty = the job's %)
+router.put("/jobs/:id/lines/:lid/adjust", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only the items of a job invoice can be changed here" };
+  { const e = openError(inv); if (e) return { error: e }; }
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "change the price adjustment"); if (d) return d; }
+  let lid = toInt(req.params.lid);
+  const pct = pctIn(req.body?.percent);
+  if (!Number.isInteger(lid)) return { error: "Invalid line" };
+  lid = await resolveLineId(db, inv.id, lid, req.body?.hint);
+  if (Number.isNaN(pct)) return { error: "Enter a valid percentage" };
+  const line = (await db.query("SELECT id, source, kind, description, spare_key AS \"spareKey\" FROM invoice_line WHERE id = $1 AND invoice_id = $2 FOR UPDATE", [lid, inv.id])).rows[0];
+  if (!line) return { error: LINE_GONE };
+  const t = await adjustTarget(db, root, inv.id, line, await jobPcts(db, root));
+  if (!t) return { error: "The price adjustment of this item cannot be changed here" };
+  if (t.table === "spare") await db.query("UPDATE job_spare_part SET markup_percent = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [t.id, pct]);
+  else if (t.table === "repair") await db.query("UPDATE job_repair_item SET markup_percent = $2 WHERE id = $1", [t.id, pct]);
+  else {
+    const row = (await db.query("SELECT data FROM job_extra_scope WHERE id = $1 FOR UPDATE", [t.id])).rows[0];
+    const d = row.data || {};
+    d[t.list] = (d[t.list] || []).map((x) => (String(x.id) === String(t.item) ? (pct === null ? (({ markupPercent, ...rest }) => rest)(x) : { ...x, markupPercent: pct }) : x));
+    await db.query("UPDATE job_extra_scope SET data = $2::jsonb WHERE id = $1", [t.id, JSON.stringify(d)]);
+  }
+  await refreshJobLines(db, inv, root);
+  await audit(db, inv.id, req, "ITEM_ADJUST", `Price adjustment: ${line.description} ${t.own ?? t.def}% -> ${pct === null ? `${t.def}% (job %)` : `${pct}%`}`, { lineId: lid, from: t.own, to: pct });
+  return null;
+}));
+
+// PUT /jobs/:id/adjust  { repairPct, sparePct }   the price adjustment of the whole job (repairs / spare parts + third party); the Extra Job Scopes follow it, an item with its own % keeps it
+router.put("/jobs/:id/adjust", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only the items of a job invoice can be changed here" };
+  { const e = openError(inv); if (e) return { error: e }; }
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "change the price adjustment"); if (d) return d; }
+  const rp = pctIn(req.body?.repairPct), sp = pctIn(req.body?.sparePct);
+  if (rp === null || sp === null || Number.isNaN(rp) || Number.isNaN(sp)) return { error: "Enter a valid percentage (0 for none)" };
+  await db.query("UPDATE job SET price_markup_percent = $2, spare_markup_percent = $3 WHERE id = $1", [root, rp, sp]);
+  const scopes = (await db.query("SELECT id, data FROM job_extra_scope WHERE job_id = $1 FOR UPDATE", [root])).rows;
+  for (const sc of scopes) { const d = sc.data || {}; d.markupPercent = rp; d.sparePercent = sp; await db.query("UPDATE job_extra_scope SET data = $2::jsonb WHERE id = $1", [sc.id, JSON.stringify(d)]); }
+  await refreshJobLines(db, inv, root);
+  await audit(db, inv.id, req, "ITEM_ADJUST", `Price adjustment of the job: repairs ${rp}%, spare parts ${sp}%`, { repairPct: rp, sparePct: sp });
+  return null;
+}));
+
+// PUT /jobs/:id/lines/:lid/qty  { qty }   the quantity of an item of an open job invoice
+router.put("/jobs/:id/lines/:lid/qty", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only the items of a job invoice can be changed here" };
+  { const e = openError(inv); if (e) return { error: e }; }
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "change invoice items"); if (d) return d; }   // extraWork: the Extra work window (any user who may do extra work on the job)
+  let lid = toInt(req.params.lid);
+  const qty = Number(req.body?.qty);
+  if (!Number.isInteger(lid)) return { error: "Invalid line" };
+  lid = await resolveLineId(db, inv.id, lid, req.body?.hint);
+  if (!(qty > 0 && qty <= 9999)) return { error: "Enter a valid quantity" };
+  const reason = String(req.body?.reason || "").replace(/\s+/g, " ").trim().slice(0, 200);   // why the quantity was changed (e.g. only part of it was issued), kept in the audit trail
+  const l = (await db.query("SELECT id, source, kind, description, qty::float AS qty, unit_price::float AS unit, part_id AS \"partId\", spare_key AS key FROM invoice_line WHERE id = $1 AND invoice_id = $2 FOR UPDATE", [lid, inv.id])).rows[0];
+  if (!l) return { error: LINE_GONE };
+  if (Math.abs(l.qty - qty) < 0.0001) return null;
+  if (l.source === "MANUAL") {
+    if (l.partId) return { error: "This item is already issued from inventory. Return it to stock first (Inventory > Return to stock) to change it." };
+    await db.query("UPDATE invoice_line SET qty = $2, amount = ROUND($2::numeric * unit_price, 2) WHERE id = $1", [lid, qty]);
+  } else {
+    const key = String(l.key || "");
+    let m, r = null;
+    if ((m = /^P(\d+)$/.exec(key))) r = await setJobPartQty(db, "id = $1 AND job_id = $2", [Number(m[1]), root], qty);
+    else if ((m = /^Q(\d+)$/.exec(key))) {
+      if (!Number.isInteger(qty)) r = { error: "The quantity of a third party item must be a whole number" };
+      else await db.query("UPDATE job_spare_quote SET qty = $2 WHERE id = $1 AND job_id = $3 AND from_invoice", [Number(m[1]), qty, root]);
+    } else if ((m = /^E(\d+):(.+)$/.exec(key))) {
+      r = await setJobPartQty(db, "extra_scope_id = $1 AND extra_item_id = $2", [Number(m[1]), m[2]], qty);
+      if (!r) await setExtraItemQty(db, Number(m[1]), "parts", m[2], qty);
+    } else if ((m = /^E([LQ])(\d+):(.+)$/.exec(key))) {
+      if (!(await setExtraItemQty(db, Number(m[2]), m[1] === "L" ? "labour" : "quotes", m[3], qty))) r = { error: "The Extra Job Scope item was not found" };
+    } else if (l.source === "APPROVAL" && l.kind === "LABOUR") {          // a repair of the approved estimate: the repair item of the job (the unit price stays, the amount follows the quantity)
+      const it = Number.isInteger(qty) ? await repairItemFor(db, root, inv.id, l) : null;
+      if (!Number.isInteger(qty)) r = { error: "The quantity of a repair must be a whole number" };
+      else if (!it) r = { error: "The repair item of this line was not found" };
+      else await db.query("UPDATE job_repair_item SET unit_price = COALESCE(unit_price, amount / GREATEST(COALESCE(qty, 1), 1)), qty = $2::integer, amount = $3::numeric * COALESCE(unit_price, amount / GREATEST(COALESCE(qty, 1), 1)) WHERE id = $1", [it.id, qty, qty]);
+    } else return { error: "The quantity of this item cannot be changed here" };
+    if (r) return r;
+    await refreshJobLines(db, inv, root);
+  }
+  if (/^(P[0-9]+|E[0-9]+:.+)$/.test(String(l.key || ""))) await noteParts(db, root, l.description, `Quantity of ${l.description}: ${l.qty} -> ${qty}${reason ? ` (${reason})` : ""}`);
+  await audit(db, inv.id, req, "ITEM_QTY", `Quantity changed: ${l.description} ${l.qty} -> ${qty}${reason ? ` (${reason})` : ""}`, { lineId: lid, from: l.qty, to: qty, ...(reason ? { reason } : {}) });
+  return null;
+}));
+
+// POST /jobs/:id/lines  { description, qty, unitPrice, partId?, kind? }   (a manual line; an inventory item of a JOB invoice is an order for Inventory)
+router.post("/jobs/:id/lines", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
   if (inv.status === "PAID") return { error: "The invoice is paid in full and locked. Void the payment first to change it." };
   if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
-  { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
-  const partId = inv.sale && req.body?.partId ? toInt(req.body.partId) : null;      // an inventory item (counter sales only): the stock goes down (an empty value is NOT item 0)
+  if (req.body?.extraWork !== true || inv.sale) { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }   // extraWork: adding from the Extra work window
+  const partId = req.body?.partId ? toInt(req.body.partId) : null;      // an inventory item (counter sale or job invoice): the stock goes down (an empty value is NOT item 0)
   let description = clean(req.body?.description)?.slice(0, 300), unitIn = req.body?.unitPrice;
   const qty = Number(req.body?.qty ?? 1);
   if (!(qty > 0 && qty <= 9999)) return { error: "Invalid quantity" };
@@ -879,29 +1258,48 @@ router.post("/jobs/:id/lines", authenticateToken, (req, res) => withInvoice(req,
     description = description || [p.name, p.brand].filter(Boolean).join(" - ").slice(0, 300);
     if (unitIn === undefined || unitIn === null || unitIn === "") unitIn = p.price;
   }
+  if (Number.isInteger(partId) && !inv.sale && root) {          // job invoice: the item is ordered from Inventory (issued later), the line comes back from the job's spare parts
+    const e = await orderPartToJob(db, inv, root, req, partId, qty, req.body?.unitPrice);
+    if (e) return e;
+    await refreshJobLines(db, inv, root);
+    return null;
+  }
   const unit = money(unitIn);
   if (!description) return { error: "Enter the description" };
   if (Number.isNaN(unit) || !(unit > 0)) return { error: "Enter the price" };
   let loc = null;
-  if (Number.isInteger(partId)) loc = await stockOut(db, { partId, qty, invoiceNo: inv.no, userId: currentUserId(req) });
+  if (Number.isInteger(partId)) loc = await stockOut(db, { partId, qty, invoiceNo: inv.no, userId: currentUserId(req), note: inv.sale ? "Counter sale" : "Job invoice item", jobId: inv.sale ? null : root });
   const n = (await db.query("SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM invoice_line WHERE invoice_id = $1 AND source = 'MANUAL'", [inv.id])).rows[0].n;
-  await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, part_id, stock_loc) VALUES ($1, 'MANUAL', $2, $3, $4, $5, $6, $7, $8, $9)",
-    [inv.id, Number.isInteger(partId) ? "PART" : "OTHER", description, qty, unit, r2(qty * unit), 2000 + Number(n), Number.isInteger(partId) ? partId : null, loc]);
+  await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, part_id, stock_loc, added_from_job) VALUES ($1, 'MANUAL', $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    [inv.id, Number.isInteger(partId) ? "PART" : (req.body?.kind === "LABOUR" ? "LABOUR" : "OTHER"), description, qty, unit, r2(qty * unit), 2000 + Number(n), Number.isInteger(partId) ? partId : null, loc, inv.sale ? null : addedFromJob(req, root)]);
   await audit(db, inv.id, req, "ITEM_ADD", `Item added: ${description} x ${qty} @ Rs. ${fmtMoney(unit)}`, { description, qty, unit, partId: Number.isInteger(partId) ? partId : null });
   return null;
 }));
  
 // DELETE /jobs/:id/lines/:lid   (manual lines only; an inventory item of a counter sale goes back to the stock)
-router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv) => {
+router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
   if (inv.status === "PAID") return { error: "The invoice is paid in full and locked. Void the payment first to change it." };
   if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
-  { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
-  const lid = toInt(req.params.lid);
+  const ew = req.body?.extraWork === true && !inv.sale && Boolean(root);   // extraWork: removing from the Extra work window
+  if (!ew) { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
+  let lid = toInt(req.params.lid);
   if (!Number.isInteger(lid)) return { error: "Invalid line" };
+  lid = await resolveLineId(db, inv.id, lid, req.body?.hint);
+  if (!(await db.query("SELECT 1 FROM invoice_line WHERE id = $1 AND invoice_id = $2", [lid, inv.id])).rowCount) return { error: LINE_GONE };
+  if (ew) {
+    const one = (await db.query("SELECT id, source, line_key, description, amount::float AS amount, spare_key FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source <> 'MANUAL' FOR UPDATE", [lid, inv.id])).rows[0];
+    if (one) {
+      if (one.source === "APPROVAL" && /^(P[0-9]+|E[0-9]+:.+)$/.test(one.spare_key || "")) {       // a spare part of the approved estimate: the reason is required
+        const why = clean(req.body?.reason)?.slice(0, 300);
+        if (!why || why.length < 3) return { error: "Enter the reason for removing this item" };
+        one.reason = why;
+      } const x = await removeJobItem(db, inv, root, req, one); if (x !== undefined) return x; }
+  }
   // a line of the approved estimate (repair price, part, quotation, extra scope) can be removed too: it is remembered, so it does not come back when the invoice is refreshed from the estimate
-  const est = (await db.query("SELECT line_key AS k, description, amount::float AS amount FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source <> 'MANUAL'", [lid, inv.id])).rows[0];
+  const est = (await db.query("SELECT line_key AS k, description, amount::float AS amount, spare_key FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source <> 'MANUAL'", [lid, inv.id])).rows[0];
   if (est) {
+    { const m = /^P(\d+)$/.exec(est.spare_key || ""); if (m && !inv.sale && ((await db.query("SELECT 1 FROM job_spare_part WHERE id = $1 AND issued_qty - returned_qty > 0", [Number(m[1])]).catch(() => ({ rowCount: 0 }))).rowCount)) return { error: "This spare part is already issued from inventory. Return it to stock first (Inventory > Return to stock) to remove it." }; }
     // needs its own permission and a reason
     if (!(await permsOf(req)).removeEstimate) return { error: "You are not allowed to remove an item of the approved estimate", status: 403 };
     const reason = clean(req.body?.reason)?.slice(0, 300);
@@ -911,11 +1309,16 @@ router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoi
     await audit(db, inv.id, req, "ITEM_REMOVE", `Estimate item removed: ${est.description} (Rs. ${fmtMoney(est.amount)}). Reason: ${reason}`, { description: est.description, amount: est.amount, reason, fromEstimate: true });
     return null;
   }
+  if (!inv.sale && (await db.query("SELECT 1 FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source = 'MANUAL' AND part_id IS NOT NULL", [lid, inv.id])).rowCount) return { error: "This item is already issued from inventory. Return it to stock first (Inventory > Return to stock) to remove it." };
   const r = await db.query("DELETE FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source = 'MANUAL' RETURNING part_id, qty::float AS qty, stock_loc, description, amount::float AS amount", [lid, inv.id]);
-  if (!r.rowCount) return { error: "This line was not found" };
+  if (!r.rowCount) {
+    const x = (await db.query("SELECT source, kind, spare_key, description FROM invoice_line WHERE id = $1 AND invoice_id = $2", [lid, inv.id])).rows[0];
+    console.error("invoice line not removed:", { lid, hint: req.body?.hint, found: x });
+    return { error: x ? `This item cannot be removed here (${x.source} / ${x.kind}).` : LINE_GONE };
+  }
   const l = r.rows[0];
   await audit(db, inv.id, req, "ITEM_REMOVE", `Item removed: ${l.description} x ${l.qty} (Rs. ${fmtMoney(l.amount)})`, { description: l.description, qty: l.qty, amount: l.amount });
-  if (inv.sale && l.part_id) await stockBack(db, { partId: l.part_id, qty: l.qty, locationId: l.stock_loc, invoiceNo: inv.no, userId: currentUserId(req) });
+  if (l.part_id) await stockBack(db, { partId: l.part_id, qty: l.qty, locationId: l.stock_loc, invoiceNo: inv.no, userId: currentUserId(req), note: inv.sale ? "Counter sale line removed" : "Job invoice item removed", jobId: inv.sale ? null : root });
   return null;
 }));
  
@@ -939,16 +1342,134 @@ router.post("/jobs/:id/lines/restore", authenticateToken, (req, res) => withInvo
   return null;
 }));
 
+// ---- Inventory > Issue stock to a running job ----
+// GET /running-jobs?q=   -> started jobs that are not completed / cancelled (search: job no, reg no, customer)
+router.get("/running-jobs", authenticateToken, async (req, res) => {
+  const q = String(req.query.q || "").trim().slice(0, 60) || null;
+  try {
+    const r = await pool.query(
+      `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", d.name AS department, c.customer_name AS "customerName"
+         FROM job j LEFT JOIN department d ON d.id = j.department_id LEFT JOIN customer c ON c.id = j.customer_id
+        WHERE j.status = 'IN_PROGRESS' AND ($1::text IS NULL OR j.job_no ILIKE '%' || $1 || '%' OR j.reg_no ILIKE '%' || $1 || '%' OR c.customer_name ILIKE '%' || $1 || '%')
+        ORDER BY j.id DESC LIMIT 15`, [q]);
+    return res.json(r.rows);
+  } catch (e) { console.error("running jobs:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// GET /issue-departments   -> the departments (Inventory > Issue stock: stock that goes to a department, not to a job)
+router.get("/issue-departments", authenticateToken, async (req, res) => {
+  try { return res.json((await pool.query("SELECT id, name FROM department WHERE COALESCE(is_active, true) ORDER BY name")).rows); }
+  catch (e) { console.error("issue departments:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// GET /jobs/:id/part-check?partId=   -> is this inventory item already on the job's spare parts list? (lineId + what is still to be issued)
+router.get("/jobs/:id/part-check", authenticateToken, async (req, res) => {
+  const jobId = toInt(req.params.id), partId = toInt(req.query.partId);
+  if (!Number.isInteger(jobId) || !Number.isInteger(partId)) return res.status(400).json({ message: "Invalid request" });
+  try {
+    const l = (await pool.query(
+      `SELECT id AS "lineId", (qty - (issued_qty - returned_qty))::float AS remaining, qty::float AS qty
+         FROM job_spare_part WHERE job_id = $1 AND part_id = $2 ORDER BY (qty - (issued_qty - returned_qty) > 0) DESC, id LIMIT 1`, [jobId, partId]).catch(() => ({ rows: [] }))).rows[0] || null;
+    const root = await rootJobId(pool, jobId).catch(() => null);
+    const inv = root ? (await pool.query("SELECT status FROM invoice WHERE job_id = $1", [root])).rows[0] : null;
+    return res.json({ onJob: Boolean(l), lineId: l?.lineId || null, remaining: l ? Math.max(0, l.remaining) : 0, invoiceStatus: inv?.status || null });
+  } catch (e) { console.error("part check:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// GET /jobs/:id/return-check?partId=   -> how much of this inventory item is issued to the job (job spare parts list) and how much was added on the job invoice
+router.get("/jobs/:id/return-check", authenticateToken, async (req, res) => {
+  const jobId = toInt(req.params.id), partId = toInt(req.query.partId);
+  if (!Number.isInteger(jobId) || !Number.isInteger(partId)) return res.status(400).json({ message: "Invalid request" });
+  try {
+    const listNet = Number((await pool.query("SELECT COALESCE(SUM(issued_qty - returned_qty), 0)::float AS n FROM job_spare_part WHERE job_id = $1 AND part_id = $2 AND issued_qty - returned_qty > 0", [jobId, partId]).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) || 0;
+    const root = await rootJobId(pool, jobId).catch(() => null);
+    const inv = root ? (await pool.query("SELECT id, status FROM invoice WHERE job_id = $1", [root])).rows[0] : null;
+    const added = inv ? Number((await pool.query("SELECT COALESCE(SUM(qty), 0)::float AS n FROM invoice_line WHERE invoice_id = $1 AND source = 'MANUAL' AND part_id = $2", [inv.id, partId])).rows[0].n) || 0 : 0;
+    return res.json({ listNet, added, total: Math.round((listNet + added) * 100) / 100, invoiceStatus: inv?.status || null });
+  } catch (e) { console.error("return check:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// POST /jobs/:id/return-part  { partId, qty, locationId?, note? }
+// An item that Inventory issued to a running job comes back to stock. First from the job's spare parts list (returned qty goes up, so the invoice shows
+// "Not issued from inventory" for it again), then from the lines that were added on the invoice (the line is reduced / removed). One transaction.
+router.post("/jobs/:id/return-part", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale) return { error: "Invalid job" };
+  if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
+  if (inv.status === "PAID") return { error: "The invoice is paid in full and locked. Void the payment first to return the item." };
+  if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
+  { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
+  const jobId = toInt(req.params.id), partId = toInt(req.body?.partId);
+  if (!Number.isInteger(jobId) || !Number.isInteger(partId)) return { error: "Invalid request" };
+  const job = (await db.query("SELECT job_no AS no, status FROM job WHERE id = $1", [jobId])).rows[0];
+  if (!job) return { error: "Job not found" };
+  if (job.status !== "IN_PROGRESS") return { error: "This job is not running (completed or cancelled)" };
+  const qty = Number(req.body?.qty);
+  if (!(qty > 0 && qty <= 9999)) return { error: "Invalid quantity" };
+  const note = clean(req.body?.note)?.slice(0, 300) || null;
+  const listLines = (await db.query("SELECT id, (issued_qty - returned_qty)::float AS net, issue_location_id AS loc FROM job_spare_part WHERE job_id = $1 AND part_id = $2 AND issued_qty - returned_qty > 0 ORDER BY id FOR UPDATE", [jobId, partId])).rows;
+  const addedLines = (await db.query("SELECT id, qty::float AS qty, unit_price::float AS unit, description, stock_loc AS loc FROM invoice_line WHERE invoice_id = $1 AND source = 'MANUAL' AND part_id = $2 ORDER BY id DESC FOR UPDATE", [inv.id, partId])).rows;
+  const listTotal = listLines.reduce((x, l) => x + l.net, 0), addedTotal = addedLines.reduce((x, l) => x + l.qty, 0);
+  if (qty > listTotal + addedTotal + 0.001) return { error: `Only ${r2(listTotal + addedTotal)} of this item is issued to ${job.no}` };
+  let left = qty;
+  for (const l of listLines) {                                        // 1. the job's spare parts list
+    if (left <= 0.0005) break;
+    const take = Math.min(l.net, left); left = r2(left - take);
+    await db.query("UPDATE job_spare_part SET returned_qty = returned_qty + $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [l.id, take]);
+    await stockBack(db, { partId, qty: take, locationId: toInt(req.body?.locationId) || l.loc || null, invoiceNo: job.no, userId: currentUserId(req), note: note || "Returned from the job to stock", jobId });
+    await audit(db, inv.id, req, "ITEM_RETURN_STOCK", `Spare part returned to stock from ${job.no}: line #${l.id} x ${take}`, { partId, qty: take, jobId, lineId: l.id });
+  }
+  for (const l of addedLines) {                                       // 2. what was added on the invoice
+    if (left <= 0.0005) break;
+    const take = Math.min(l.qty, left); left = r2(left - take);
+    if (take >= l.qty - 0.0005) await db.query("DELETE FROM invoice_line WHERE id = $1 AND invoice_id = $2", [l.id, inv.id]);
+    else await db.query("UPDATE invoice_line SET qty = qty - $3, amount = $4 WHERE id = $1 AND invoice_id = $2", [l.id, inv.id, take, r2((l.qty - take) * l.unit)]);
+    await stockBack(db, { partId, qty: take, locationId: toInt(req.body?.locationId) || l.loc || null, invoiceNo: job.no, userId: currentUserId(req), note: note || "Returned from the job to stock", jobId });
+    await audit(db, inv.id, req, "ITEM_REMOVE", `Item returned to stock from ${job.no}: ${l.description} x ${take}${take < l.qty ? ` (line reduced to ${r2(l.qty - take)})` : " (line removed)"}`, { description: l.description, qty: take, partId, jobId });
+  }
+  return null;
+}));
+
+// POST /jobs/:id/issue-part  { partId, qty, locationId?, technician?, note? }
+// The item is NOT on the job's spare parts list: the stock goes out to the job AND the item is added to the job invoice (one transaction).
+router.post("/jobs/:id/issue-part", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale) return { error: "Invalid job" };
+  if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
+  if (inv.status === "PAID") return { error: "The invoice is paid in full and locked. Void the payment first to change it." };
+  if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
+  { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
+  const jobId = toInt(req.params.id), partId = toInt(req.body?.partId);
+  if (!Number.isInteger(jobId) || !Number.isInteger(partId)) return { error: "Invalid request" };
+  const job = (await db.query("SELECT job_no AS no, status FROM job WHERE id = $1", [jobId])).rows[0];
+  if (!job) return { error: "Job not found" };
+  if (job.status !== "IN_PROGRESS") return { error: "This job is not running (completed or cancelled)" };
+  const qty = Number(req.body?.qty);
+  if (!(qty > 0 && qty <= 9999)) return { error: "Invalid quantity" };
+  const onJob = (await db.query("SELECT 1 FROM job_spare_part WHERE job_id = $1 AND part_id = $2 AND qty - (issued_qty - returned_qty) > 0", [jobId, partId]).catch(() => ({ rowCount: 0 }))).rowCount;
+  if (onJob) return { error: "This item is already on the job's spare parts list. Issue it from there (no need to add it to the invoice)." };
+  const p = (await db.query("SELECT name, brand, price::float AS price FROM spare_part WHERE id = $1 AND is_active", [partId])).rows[0];
+  if (!p) return { error: "Item not found" };
+  const lay = (await db.query("SELECT sell_price::float AS price FROM stock_layer WHERE part_id = $1 AND qty_left > 0 ORDER BY received_at, id LIMIT 1", [partId]).catch(() => ({ rows: [] }))).rows[0];
+  const unit = money(lay?.price > 0 ? lay.price : p.price);
+  if (Number.isNaN(unit) || !(unit > 0)) return { error: "This item has no selling price. Set the price in Inventory first." };
+  const description = [p.name, p.brand].filter(Boolean).join(" - ").slice(0, 300);
+  const loc = await stockOut(db, { partId, qty, invoiceNo: job.no, userId: currentUserId(req), note: clean(req.body?.note)?.slice(0, 300) || "Issued to job from Inventory", jobId, locationId: toInt(req.body?.locationId) || null, technician: clean(req.body?.technician)?.slice(0, 80) || null, signature: cleanSig(req.body?.technicianSignature) });
+  const n = (await db.query("SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM invoice_line WHERE invoice_id = $1 AND source = 'MANUAL'", [inv.id])).rows[0].n;
+  await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, part_id, stock_loc) VALUES ($1, 'MANUAL', 'PART', $2, $3, $4, $5, $6, $7, $8)",
+    [inv.id, description, qty, unit, r2(qty * unit), 2000 + Number(n), partId, loc]);
+  await audit(db, inv.id, req, "ITEM_ADD", `Item issued from Inventory to ${job.no} and added: ${description} x ${qty} @ Rs. ${fmtMoney(unit)}`, { description, qty, unit, partId, jobId });
+  return null;
+}));
+
 // GET /sale-parts?q=   -> inventory items for a counter sale (with the stock that can be sold)
 router.get("/sale-parts", authenticateToken, async (req, res) => {
   const q = String(req.query.q || "").trim().slice(0, 60) || null;
   try {
     const r = await pool.query(
       `WITH m AS (
-         SELECT p.id, p.name, p.part_no, p.brand, p.quality, p.unit, p.price, p.barcode, p.sku FROM spare_part p
+         SELECT p.id, p.name, p.part_no, p.brand, p.quality, p.unit, p.price, p.barcode, p.sku, p.image_url FROM spare_part p
           WHERE p.is_active AND ($1::text IS NULL OR p.name ILIKE '%' || $1 || '%' OR p.part_no ILIKE '%' || $1 || '%' OR p.brand ILIKE '%' || $1 || '%' OR p.sku ILIKE '%' || $1 || '%' OR p.barcode = $1)
           ORDER BY (p.barcode = $1 OR p.part_no = $1 OR p.sku = $1) DESC NULLS LAST, p.name LIMIT 30)
-       SELECT m.id, m.name, m.part_no AS "partNo", m.brand, m.quality, m.unit, m.price::float AS price, m.barcode, m.sku,
+       SELECT m.id, m.name, m.part_no AS "partNo", m.brand, m.quality, m.unit, m.price::float AS price, m.barcode, m.sku, m.image_url AS "imageUrl",
               COALESCE((SELECT SUM(b.qty_on_hand - b.qty_reserved) FROM stock_balance b WHERE b.part_id = m.id), 0)::float AS available,
               -- FIFO selling layers (oldest first): a sale of N pieces is priced layer by layer
               COALESCE((SELECT json_agg(json_build_object('qty', l.qty_left::float, 'price', l.sell_price::float) ORDER BY l.received_at, l.id)
@@ -1158,6 +1679,17 @@ router.post("/jobs/:id/returns", authenticateToken, (req, res) => withInvoice(re
 }));
 
 // POST /jobs/:id/payments  { amount, method, reference?, note?, paidAt?, tendered? }   (tendered = the cash the customer gave, CASH only)
+// spare parts of the job's list on this invoice that Inventory has not (fully) issued to the job yet
+async function notIssuedParts(db, invoiceId) {
+  const r = await db.query(
+    `SELECT l.description, s.qty::float AS qty, (s.issued_qty - s.returned_qty)::float AS issued
+       FROM invoice_line l JOIN job_spare_part s ON s.part_id IS NOT NULL AND (
+             s.id = CASE WHEN l.spare_key ~ '^P[0-9]+$' THEN substr(l.spare_key, 2)::int END
+          OR (l.spare_key ~ '^E[0-9]+:' AND s.extra_scope_id = CASE WHEN l.spare_key ~ '^E[0-9]+:' THEN split_part(substr(l.spare_key, 2), ':', 1)::int END AND s.extra_item_id = split_part(l.spare_key, ':', 2)))
+      WHERE l.invoice_id = $1 AND l.kind = 'PART' AND l.part_id IS NULL AND l.spare_key IS NOT NULL AND s.issued_qty - s.returned_qty < s.qty - 0.001 ORDER BY l.sort_order, l.id`, [invoiceId]).catch(() => ({ rows: [] }));
+  return r.rows;
+}
+
 router.post("/jobs/:id/payments", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
   if (root) {                                               // a job invoice takes money only after the job is completed (counter sales have no job)
@@ -1166,6 +1698,8 @@ router.post("/jobs/:id/payments", authenticateToken, (req, res) => withInvoice(r
                    OR EXISTS (SELECT 1 FROM job_stage js WHERE js.job_id = j.id AND js.stage_no = (to_jsonb(d)->>'job_end_stage_no')::int AND js.status = 'COMPLETED')))) AS done
          FROM job j LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [root])).rows[0];
     if (j && !j.done && j.status !== "CANCELLED") return { error: "Payments can be recorded after the job is completed" };
+    const open = j && j.status !== "CANCELLED" ? await notIssuedParts(db, inv.id) : [];   // the parts must be issued from Inventory before the customer pays
+    if (open.length) return { error: `Payment cannot be recorded yet. These spare parts are not issued from inventory: ${open.slice(0, 5).map((x) => x.description).join(", ")}${open.length > 5 ? ` and ${open.length - 5} more` : ""}. Ask Inventory & Spare Parts to issue them to the job first.` };
   }
   const b = req.body || {};
   const amount = money(b.amount);
@@ -1483,7 +2017,12 @@ router.post("/jobs/:id/cancel", authenticateToken, async (req, res) => {
     }
 
     // the invoice that was already created stays as it was (its lines are kept for the record) but is marked CANCELLED
-    if (inv) await client.query("UPDATE invoice SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [inv.id]);
+    // inventory items that were added to the job invoice by hand go back to the stock
+    if (inv) {
+      const back = (await client.query("SELECT l.part_id, l.qty::float AS qty, l.stock_loc AS loc, i.invoice_no AS no FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id WHERE l.invoice_id = $1 AND l.source = 'MANUAL' AND l.part_id IS NOT NULL", [inv.id])).rows;
+      for (const b of back) await stockBack(client, { partId: b.part_id, qty: b.qty, locationId: b.loc, invoiceNo: b.no, userId: currentUserId(req), note: "Job cancelled, invoice item back to stock", jobId: root });
+      await client.query("UPDATE invoice SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [inv.id]);
+    }
     // an inspection fee gets its OWN new invoice (linked to the cancelled job)
     if (fee > 0) {
       const cfg = await invoiceSettings(pool);

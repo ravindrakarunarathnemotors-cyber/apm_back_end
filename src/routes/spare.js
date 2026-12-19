@@ -13,6 +13,7 @@ dayjs.extend(timezone);
 
 const router = express.Router();
 pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS extra_scope_id integer, ADD COLUMN IF NOT EXISTS extra_item_id text").catch(() => {});
+pool.query("ALTER TABLE job_spare_quote ADD COLUMN IF NOT EXISTS qty numeric(12,2) NOT NULL DEFAULT 1").catch(() => {});   // how many of the item are needed (quotation request)
 pool.query("ALTER TABLE job_spare_quote ADD COLUMN IF NOT EXISTS extra_scope_id integer, ADD COLUMN IF NOT EXISTS extra_item_id text").catch(() => {});   // lines of the Extra Job Scope carry extra_scope_id; this stage shows only its own lines
 
 // ---- notification for the Inventory & Spare Parts team ----
@@ -75,6 +76,16 @@ const currentUserId = (req) => {
 };
 const STOCK = ["IN_STOCK", "OUT_OF_STOCK", "UNKNOWN"];
 
+// The spare parts are completed when the Vehicle Job Inspection is signed. After that only these roles can change them
+// (while the job is still open): the same roles that may update a signed inspection (EDIT_AFTER_SIGN_ROLE_IDS of the job inspection routes, keep them the same).
+const EDIT_AFTER_SIGN_ROLE_IDS = [1];
+async function hasEditRole(req) {
+  const uid = currentUserId(req);
+  if (!uid || EDIT_AFTER_SIGN_ROLE_IDS.length === 0) return false;
+  const r = await pool.query("SELECT role_id FROM admin_user WHERE id = $1", [uid]);
+  return r.rowCount > 0 && EDIT_AFTER_SIGN_ROLE_IDS.includes(Number(r.rows[0].role_id));
+}
+
 // Quantities can have decimals (1.5 L of oil) for items measured in litres, kg, metres ... : job_spare_part.qty becomes a decimal number (once) and
 // the unit of the item (from the Item master) is kept on the line. Items counted in pieces (Nos, Set, Pair, Box ...) stay whole numbers.
 pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS unit varchar(20)").then(async () => {
@@ -116,7 +127,7 @@ const reached = (job) => job.status === "IN_PROGRESS" && job.hasSpareParts
 pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS markup_percent numeric(6,2)").catch(() => {});   // price adjustment of THIS part (NULL = the job's spare parts adjustment)
 const ITEM_SELECT = `SELECT id, part_id AS "partId", name, brand, quality, qty::float AS qty, unit, (unit IS NULL OR lower(btrim(unit)) <> ALL ($WHOLE::text[])) AS "decimalQty", unit_price::float AS "unitPrice", price_source AS "priceSource",
                             stock_status AS "stockStatus", note, COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_spare_part`;
-const QUOTE_SELECT = `SELECT id, photo_url AS "photoUrl", description, status, quoted_price::float AS "quotedPrice", quoted_note AS "quotedNote", quoted_at AS "quotedAt" FROM job_spare_quote`;
+const QUOTE_SELECT = `SELECT id, photo_url AS "photoUrl", description, qty::float AS qty, status, quoted_price::float AS "quotedPrice", quoted_note AS "quotedNote", quoted_at AS "quotedAt" FROM job_spare_quote`;
 
 async function options(db) {
   const r = await db.query("SELECT kind, name FROM spare_part_option WHERE is_active ORDER BY kind, sort_order, id");
@@ -160,7 +171,7 @@ router.get("/jobs/:id/spare-parts", authenticateToken, async (req, res) => {
     if (!job) return res.status(404).json({ message: "Job not found" });
     if (!job.hasSpareParts) return res.status(409).json({ message: `Spare parts are not used in the ${job.departmentName || "selected"} department` });
     const [state, prev, opts] = await Promise.all([listState(pool, jobId), previousStage(pool, jobId), options(pool)]);
-    return res.json({ job, ...state, previous: prev, options: opts, reached: reached(job), canRecord: reached(job) && !state.header.completedAt });
+    return res.json({ job, ...state, previous: prev, options: opts, reached: reached(job), canRecord: reached(job) && (!state.header.completedAt || await hasEditRole(req)) });
   } catch (e) {
     console.error("load spare parts:", e.code, e.message);
     return res.status(500).json({ message: "Server error" });
@@ -175,7 +186,7 @@ async function guard(req, res) {
   if (!job) { res.status(404).json({ message: "Job not found" }); return null; }
   if (!reached(job)) { res.status(409).json({ message: "This job is not ready for the spare parts stage" }); return null; }
   const h = await pool.query("SELECT completed_at FROM job_spare_parts WHERE job_id = $1", [jobId]);
-  if (h.rows[0]?.completed_at) { res.status(409).json({ message: "The spare parts stage is already completed" }); return null; }
+  if (h.rows[0]?.completed_at && !(await hasEditRole(req))) { res.status(409).json({ message: "The spare parts stage is already completed" }); return null; }
   await pool.query("INSERT INTO job_spare_parts (job_id, saved_by) VALUES ($1, $2) ON CONFLICT (job_id) DO NOTHING", [jobId, currentUserId(req)]);
   await pool.query("UPDATE job_spare_parts SET updated_at = CURRENT_TIMESTAMP WHERE job_id = $1", [jobId]); // every change marks the list as "not uploaded yet"
   return { job, jobId };
@@ -293,13 +304,15 @@ router.delete("/jobs/:id/spare-parts/items/:itemId", authenticateToken, async (r
   } catch (e) { console.error("remove spare part:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
-// Third-party quotation requests: { photoUrl?, description }
+// Third-party quotation requests: { photoUrl?, description, qty? }
 router.post("/jobs/:id/spare-parts/quotes", authenticateToken, async (req, res) => {
   try {
     const g = await guard(req, res); if (!g) return;
     const description = clean(req.body?.description);
     if (!description || description.length > 1000) return res.status(400).json({ message: "Add a description of the item" });
-    await pool.query("INSERT INTO job_spare_quote (job_id, photo_url, description, created_by) VALUES ($1, $2, $3, $4)", [g.jobId, clean(req.body?.photoUrl), description, currentUserId(req)]);
+    const qty = req.body?.qty == null || req.body.qty === "" ? 1 : Number(req.body.qty);
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 100000) return res.status(400).json({ message: "Enter a valid quantity" });
+    await pool.query("INSERT INTO job_spare_quote (job_id, photo_url, description, qty, created_by) VALUES ($1, $2, $3, $4, $5)", [g.jobId, clean(req.body?.photoUrl), description, Math.round(qty * 100) / 100, currentUserId(req)]);
     return reply(res, g.jobId, 201);
   } catch (e) { console.error("add quote:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });

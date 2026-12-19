@@ -79,11 +79,15 @@ async function approvedWork(db, jobId) {
   return groups;
 }
 
+// "Review Team Inspection Sheet" (Department Head) is skipped for now: the job goes straight on after the Team Self-Inspection. TEAM_REVIEW_REQUIRED=true brings the review back.
+const REQUIRE_REVIEW = String(process.env.TEAM_REVIEW_REQUIRED || "").toLowerCase() === "true";
+
 async function loadJob(db, jobId) {
   const r = await db.query(
     `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo",
             j.department_id AS "departmentId", d.name AS "departmentName",
             COALESCE(d.has_team_inspection, false) AS "hasStage", d.team_inspection_stage_no AS "thisStageNo",
+            COALESCE(d.has_team_review, false) AS "hasReview", d.team_review_stage_no AS "reviewStageNo",
             c.customer_name AS "customerName"
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   const job = r.rows[0] || null;
@@ -197,6 +201,13 @@ router.post("/jobs/:id/team-inspection/complete", authenticateToken, async (req,
       await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next]);
       await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next, jobId]);
       stageNo = next;
+      // the review stage is skipped: it is completed at once and the job moves on to the stage after it
+      if (!REQUIRE_REVIEW && job.hasReview && Number(job.reviewStageNo) === next) {
+        await client.query(`UPDATE job_stage SET status = 'COMPLETED', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), completed_at = CURRENT_TIMESTAMP, completed_by = $3 WHERE job_id = $1 AND stage_no = $2`, [jobId, next, uid]);
+        await client.query(`UPDATE job_stage SET status = 'IN_PROGRESS', started_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND stage_no = $2`, [jobId, next + 1]);
+        await client.query("UPDATE job SET current_stage_no = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [next + 1, jobId]);
+        stageNo = next + 1;
+      }
     }
     await client.query("COMMIT");
     return res.json({ message: "Team Self-Inspection completed", currentStageNo: stageNo, stageCompleted: stageNo !== job.stageNo });

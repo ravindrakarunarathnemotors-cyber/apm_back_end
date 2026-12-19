@@ -1350,6 +1350,14 @@ const sendAppointmentSms = async (customerId, appts) => {
   } catch (e) { console.error("appointment sms:", e.message); }
 };
 
+// Appointments dashboard (list, stats, calendar edits, actions, reminders): appointment_board.routes.js (same folder)
+const apptBoard = require("./appointment_board")({
+  pool, authenticateToken, ensureAppointments, ownJobsOf, canOpenAppointment, currentUserId, clean, toInt,
+  getSms: () => welcomeSms, sendPushToUser, apptNo, fmtApptDate,
+});
+router.use(apptBoard);
+apptBoard.startAutoReminders();   // sends nothing until an administrator switches "Automatic reminders" on in the dashboard
+
 router.post("/appointments", authenticateToken, async (req, res) => {
   const userId = currentUserId(req);
   const customerId = toInt(req.body?.customerId);
@@ -1386,6 +1394,7 @@ router.post("/appointments", authenticateToken, async (req, res) => {
       if (fresh.length) {
         sendPushToUser(consultantId, { title: fresh.length > 1 ? `${fresh.length} new appointments` : "New appointment", body: fresh.map((a) => `${a.regNo} · ${fmtApptDate(a.date, a.time)}`).join(", "), tag: `new-appt-${fresh[0].id}` });
         sendAppointmentSms(customerId, fresh);
+        for (const a of fresh) apptBoard.logAppt(a.id, "BOOKED", `Booked for ${fmtApptDate(a.date, a.time)}`, userId);
       }
       return res.status(201).json({ message: "Appointment created", appointments: out });
     } catch (e) { try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ } throw e; }
@@ -1459,41 +1468,6 @@ router.get("/bays/dashboard", authenticateToken, async (req, res) => {
   }
 });
 
-router.get("/appointments", authenticateToken, async (req, res) => {
-  try {
-    await ensureAppointments();
-    const own = await ownJobsOf(req);   // a consultant sees only his own appointments
-    if (own === -1) return res.json({ rows: [], counts: { pending: 0, today: 0 } });
-    const status = ["PENDING", "CONVERTED", "CANCELLED", "ALL"].includes(req.query.status) ? req.query.status : "PENDING";
-    const search = String(req.query.search || "").trim().slice(0, 60) || null;
-    const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : null);   // ?from / ?to = the appointment date range (inclusive)
-    const from = day(req.query.from), to = day(req.query.to);
-    const r = await pool.query(
-      `SELECT a.id, a.status, a.reg_no AS "regNo", a.appointment_date::text AS "appointmentDate", left(a.appointment_time::text, 5) AS "appointmentTime",
-              a.sales_officer AS "salesOfficer", a.matter, a.customer_id AS "customerId", a.vehicle_id AS "vehicleId", a.consultant_id AS "consultantId", a.job_id AS "jobId",
-              c.customer_name AS "customerName", c.contact_number AS phone, trim(concat(u.first_name, ' ', u.last_name)) AS "consultantName", d.name AS "departmentName", j.job_no AS "jobNo",
-              a.created_at AS "createdAt", a.cancel_reason AS "cancelReason"
-         FROM job_appointment a
-         JOIN customer c ON c.id = a.customer_id
-         LEFT JOIN admin_user u ON u.id = a.consultant_id
-         LEFT JOIN department d ON d.id = a.department_id
-         LEFT JOIN job j ON j.id = a.job_id
-        WHERE ($1::text = 'ALL' OR a.status = $1::text)
-          AND ($2::int IS NULL OR a.consultant_id = $2::int)
-          AND ($3::text IS NULL OR a.reg_no ILIKE '%' || $3 || '%' OR c.customer_name ILIKE '%' || $3 || '%' OR c.contact_number ILIKE '%' || $3 || '%')
-          AND ($4::date IS NULL OR a.appointment_date >= $4::date)
-          AND ($5::date IS NULL OR a.appointment_date <= $5::date)
-        ORDER BY (a.status = 'PENDING') DESC, a.appointment_date ASC, a.appointment_time ASC NULLS LAST, a.id DESC
-        LIMIT 300`, [status, own, search, from, to]);
-    const k = await pool.query(
-      `SELECT count(*) FILTER (WHERE status = 'PENDING')::int AS pending,
-              count(*) FILTER (WHERE status = 'PENDING' AND appointment_date = CURRENT_DATE)::int AS today,
-              count(*) FILTER (WHERE status = 'PENDING' AND appointment_date < CURRENT_DATE)::int AS late
-         FROM job_appointment WHERE ($1::int IS NULL OR consultant_id = $1::int)`, [own]);
-    return res.json({ rows: r.rows.map((x) => ({ ...x, appointmentNo: apptNo(x.id) })), counts: k.rows[0] });
-  } catch (e) { console.error("Error loading appointments:", e); return res.status(500).json({ message: "Server error" }); }
-});
-
 // "Create job" from an appointment: the same job + stages as Start Job; the appointment becomes CONVERTED
 router.post("/appointments/:id/start-job", authenticateToken, async (req, res) => {
   const userId = currentUserId(req);
@@ -1507,7 +1481,7 @@ router.post("/appointments/:id/start-job", authenticateToken, async (req, res) =
       await client.query("BEGIN");
       const a = (await client.query("SELECT * FROM job_appointment WHERE id = $1 FOR UPDATE", [id])).rows[0];
       if (!a) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Appointment not found" }); }
-      if (a.status !== "PENDING") { await client.query("ROLLBACK"); return res.status(409).json({ message: a.status === "CONVERTED" ? "A job was already created for this appointment" : "This appointment is cancelled" }); }
+      if (a.status !== "PENDING") { await client.query("ROLLBACK"); return res.status(409).json({ message: a.status === "CONVERTED" ? "A job was already created for this appointment" : a.status === "NO_SHOW" ? "This appointment is marked as a no-show. Reopen it first" : "This appointment is cancelled" }); }
       if (!(await canOpenAppointment(req, a))) { await client.query("ROLLBACK"); return res.status(403).json({ message: "This appointment belongs to another consultant" }); }
       const seq = await client.query("SELECT nextval(pg_get_serial_sequence('job', 'id')) AS id");
       const jobId = seq.rows[0].id, jobNo = `JOB-${String(jobId).padStart(5, "0")}`;
@@ -1533,6 +1507,7 @@ router.post("/appointments/:id/start-job", authenticateToken, async (req, res) =
       job = { id: jobId, jobNo, regNo: a.reg_no, currentStageNo: INITIAL_COMPLETED_STAGES + 1, consultantId: a.consultant_id, customerId: a.customer_id };
     } catch (e) { try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ } throw e; }
     finally { client.release(); }
+    apptBoard.logAppt(id, "JOB_CREATED", `Job ${job.jobNo} created`, userId);
     sendPushToUser(job.consultantId, { title: "New job assigned to you", body: `${job.jobNo} · ${job.regNo}`, tag: `new-job-${job.id}` });
     sendJobStartedSms(job.customerId, [job]);
     return res.status(201).json({ message: "Job created", jobs: [job] });
@@ -1549,8 +1524,9 @@ router.post("/appointments/:id/cancel", authenticateToken, async (req, res) => {
     const a = (await pool.query("SELECT id, consultant_id, status FROM job_appointment WHERE id = $1", [id])).rows[0];
     if (!a) return res.status(404).json({ message: "Appointment not found" });
     if (!(await canOpenAppointment(req, a))) return res.status(403).json({ message: "This appointment belongs to another consultant" });
-    if (a.status !== "PENDING") return res.status(409).json({ message: a.status === "CONVERTED" ? "A job was already created for this appointment" : "Already cancelled" });
+    if (a.status !== "PENDING") return res.status(409).json({ message: a.status === "CONVERTED" ? "A job was already created for this appointment" : a.status === "NO_SHOW" ? "This appointment is marked as a no-show" : "Already cancelled" });
     await pool.query("UPDATE job_appointment SET status = 'CANCELLED', cancel_reason = $2, cancelled_at = CURRENT_TIMESTAMP, cancelled_by = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [id, reason, currentUserId(req)]);
+    apptBoard.logAppt(id, "CANCELLED", reason, currentUserId(req));
     return res.json({ message: "Appointment cancelled" });
   } catch (e) { console.error("Error cancelling the appointment:", e); return res.status(500).json({ message: "Server error" }); }
 });
@@ -1582,8 +1558,8 @@ const JOB_COLUMNS = `SELECT
          jc.start_confirmed_at                           AS "startedAt",
          trim(concat(sc.first_name, ' ', sc.last_name))  AS "startedByName",
          j.current_stage_no                              AS "stageNo",
-         COALESCE(d.has_job_activation, false)           AS "activationEnabled",
-         ja.activated_at                                 AS "activatedAt",
+         (COALESCE(d.has_job_activation, false) OR COALESCE(d.requires_initial_approval, false)) AS "activationEnabled",
+         COALESCE(ja.activated_at, CASE WHEN COALESCE(d.requires_initial_approval, false) THEN jc.start_confirmed_at END) AS "activatedAt",
          bw.finished_at                                  AS "bayFinishedAt",
          sj.job_no                                       AS "transferredFromJobNo",
          sd.name                                         AS "transferredFromDept",

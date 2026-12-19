@@ -36,9 +36,6 @@ pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS unused_pa
 // The estimate the customer gets by SMS is kept as a page (estimate_html) behind a long random link (estimate_token); the app page /estimate/<token> shows it
 pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS estimate_token text, ADD COLUMN IF NOT EXISTS estimate_html text")
   .catch((e) => console.error("customer approval: could not add the estimate_token / estimate_html columns:", e.code, e.message));
-// the estimate sent BEFORE the customer confirmation (full) and the one sent AFTER it (approved scope) are both kept, for the Report column of the job lists
-pool.query("ALTER TABLE job_customer_approval ADD COLUMN IF NOT EXISTS estimate_token_full text, ADD COLUMN IF NOT EXISTS estimate_html_full text, ADD COLUMN IF NOT EXISTS estimate_token_approved text, ADD COLUMN IF NOT EXISTS estimate_html_approved text")
-  .catch((e) => console.error("customer approval: could not add the estimate kind columns:", e.code, e.message));
 
 // the estimate document comes from the staff's browser: scripts, event handlers and javascript: links are removed before it is stored
 const cleanDoc = (h) => String(h || "").slice(0, 400000)
@@ -93,12 +90,14 @@ const reached = (job) => job.status === "IN_PROGRESS" && job.hasApproval && job.
 async function context(db, jobId) {
   const [parts, quotes, allQuotes, repairs, causes, wash, mk, treeRows] = await Promise.all([
     // the % chosen on a single line (null = follows the job's spare parts %); falls back to the old query when the column does not exist
-    db.query(`SELECT id, name, brand, quality, qty, unit_price::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [jobId])
+    db.query(`SELECT id, name, brand, quality, qty, unit_price::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_spare_part WHERE job_id = $1 AND NOT COALESCE(from_invoice, false) ORDER BY id`, [jobId])   // the items added in the Extra Job Scope window (from_invoice) are not part of this estimate
       .catch(() => db.query(`SELECT id, name, brand, quality, qty, unit_price::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim" FROM job_spare_part WHERE job_id = $1 ORDER BY id`, [jobId]))
       .catch(() => ({ rows: [] })),
-    db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 AND quoted_price IS NOT NULL ORDER BY id`, [jobId]).catch(() => ({ rows: [] })),
+    db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 AND quoted_price IS NOT NULL AND NOT COALESCE(from_invoice, false) ORDER BY id`, [jobId])
+      .catch(() => db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 AND quoted_price IS NOT NULL ORDER BY id`, [jobId])).catch(() => ({ rows: [] })),   // third party items requested in the Extra Job Scope window are not part of this estimate
     // every third-party quotation, also the ones without a price yet (shown as "Pending" in the estimate; they are not in the totals)
-    db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 ORDER BY id`, [jobId]).catch(() => ({ rows: [] })),
+    db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 AND NOT COALESCE(from_invoice, false) ORDER BY id`, [jobId])
+      .catch(() => db.query(`SELECT id, description, quoted_price::float AS "quotedPrice" FROM job_spare_quote WHERE job_id = $1 ORDER BY id`, [jobId])).catch(() => ({ rows: [] })),
     db.query(`SELECT description, repair_type AS "repairType", amount::float AS amount, COALESCE(qty, 1) AS qty, COALESCE(unit_price, amount / GREATEST(COALESCE(qty, 1), 1))::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim", markup_percent::float AS "markupPercent" FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id`, [jobId])
       .catch(() => db.query(`SELECT description, repair_type AS "repairType", amount::float AS amount, COALESCE(qty, 1) AS qty, COALESCE(unit_price, amount / GREATEST(COALESCE(qty, 1), 1))::float AS "unitPrice", COALESCE(warranty_claim, false) AS "warrantyClaim" FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id`, [jobId]))
       .catch(() => ({ rows: [] })),
@@ -313,7 +312,7 @@ router.post("/jobs/:id/customer-approval/send-parts-sms", authenticateToken, asy
     const appBase = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
     const prefix = /^\/[A-Za-z0-9_\-/]*$/.test(req.baseUrl || "") ? req.baseUrl : "";   // where this API is mounted; the page uses it to find the data
     const base = String(process.env.PUBLIC_API_URL || `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
-    const link = appBase ? `${appBase}/parts-report/${token}${prefix ? `?p=${prefix}` : ""}` : `${base}/evidence/public/client-parts/${token}`;
+    const link = appBase ? `${appBase}/spare-parts/${token}${prefix ? `?p=${prefix}` : ""}` : `${base}/evidence/public/client-parts/${token}`;
     const text = await renderSms("partsList", { regNo: g.job.regNo, jobNo: g.job.jobNo, link });
     const c = await pool.query(
       `SELECT COALESCE(NULLIF(c.alt_contact_number, ''), c.contact_number) AS phone, c.contact_number AS main_phone
@@ -332,9 +331,7 @@ router.get("/public/estimate-data/:token", async (req, res) => {
   try {
     const token = clean(req.params.token);
     if (!token || !/^[a-f0-9]{16,64}$/.test(token)) return res.status(404).json({ message: "This estimate could not be found." });
-    const r = await pool.query(
-      `SELECT COALESCE(CASE WHEN a.estimate_token = $1 THEN a.estimate_html END, CASE WHEN a.estimate_token_full = $1 THEN a.estimate_html_full END, CASE WHEN a.estimate_token_approved = $1 THEN a.estimate_html_approved END) AS estimate_html, j.job_no
-         FROM job_customer_approval a JOIN job j ON j.id = a.job_id WHERE a.estimate_token = $1 OR a.estimate_token_full = $1 OR a.estimate_token_approved = $1`, [token]);
+    const r = await pool.query("SELECT a.estimate_html, j.job_no FROM job_customer_approval a JOIN job j ON j.id = a.job_id WHERE a.estimate_token = $1", [token]);
     const html = r.rows[0]?.estimate_html;
     if (!html) return res.status(404).json({ message: "This estimate could not be found." });
     const css = (html.match(/<style[^>]*>([\s\S]*?)<\/style>/i) || [])[1] || "";
@@ -508,12 +505,6 @@ router.post("/jobs/:id/customer-approval/send-sms", authenticateToken, async (re
       const tk = await pool.query("SELECT estimate_token FROM job_customer_approval WHERE job_id = $1", [g.jobId]);
       const token = tk.rows[0]?.estimate_token || randomBytes(24).toString("hex");
       await pool.query("UPDATE job_customer_approval SET estimate_token = $1, estimate_html = $2 WHERE job_id = $3", [token, doc, g.jobId]);
-      // also kept per kind (before / after the customer confirmation) so both can be opened from the job list
-      try {
-        const col = full ? "full" : "approved";
-        const kt = (await pool.query(`SELECT estimate_token_${col} AS t FROM job_customer_approval WHERE job_id = $1`, [g.jobId])).rows[0]?.t || randomBytes(24).toString("hex");
-        await pool.query(`UPDATE job_customer_approval SET estimate_token_${col} = $1, estimate_html_${col} = $2 WHERE job_id = $3`, [kt, doc, g.jobId]);
-      } catch (e) { console.error("approval estimate kind:", e.code, e.message); }
       const appBase = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
       const prefix = /^\/[A-Za-z0-9_\-/]*$/.test(req.baseUrl || "") ? req.baseUrl : "";   // where this API is mounted; the page uses it to find the data
       if (appBase) text = `${text} View the estimate: ${appBase}/estimate/${token}${prefix ? `?p=${prefix}` : ""}`;

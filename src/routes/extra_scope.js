@@ -97,7 +97,7 @@ pool.query(`
   )`).then(async () => {
   // the estimate page (link in the SMS), and what was uploaded to Inventory & Spare Parts; the Extra Job Scope lines carry extra_scope_id in the spare part tables
   for (const q of [
-    "ALTER TABLE job_extra_scope ADD COLUMN IF NOT EXISTS estimate_token text, ADD COLUMN IF NOT EXISTS estimate_html text, ADD COLUMN IF NOT EXISTS inventory_sent_at timestamp, ADD COLUMN IF NOT EXISTS inventory_sig text",
+    "ALTER TABLE job_extra_scope ADD COLUMN IF NOT EXISTS estimate_token text, ADD COLUMN IF NOT EXISTS estimate_html text, ADD COLUMN IF NOT EXISTS inventory_sent_at timestamp, ADD COLUMN IF NOT EXISTS inventory_sig text, ADD COLUMN IF NOT EXISTS evidence_token text, ADD COLUMN IF NOT EXISTS evidence_sent_at timestamp",
     "ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS extra_scope_id integer, ADD COLUMN IF NOT EXISTS extra_item_id text",
     "ALTER TABLE job_spare_quote ADD COLUMN IF NOT EXISTS extra_scope_id integer, ADD COLUMN IF NOT EXISTS extra_item_id text",
   ]) { try { await pool.query(q); } catch (e) { console.error("extra scope setup:", e.code, e.message); } }
@@ -332,6 +332,10 @@ router.post("/jobs/:id/scopes/:sid/send-sms", authenticateToken, async (req, res
         link = app ? `${app}/estimate/${token}?p=${encodeURIComponent(req.baseUrl || "/extra-scope")}` : `${api}${req.baseUrl || "/extra-scope"}/public/estimate/${token}`;
       } catch (e) { console.error("extra scope estimate link:", e.code, e.message); }
     }
+    if (req.body?.linkOnly === true) {   // WhatsApp: only the link of the estimate page is made (nothing is sent, nothing is stored apart from the estimate page itself)
+      if (!link) return res.status(500).json({ message: "Could not make the estimate link" });
+      return res.json({ link, total: t.total });
+    }
     let text = approved
       ? await renderSms("extraApproved", { regNo: job.regNo, amount, time, link })
       : await renderSms("extraEstimate", { regNo: job.regNo, amount, time: req.body?.includeTime !== false ? time : "", link });
@@ -346,6 +350,73 @@ router.post("/jobs/:id/scopes/:sid/send-sms", authenticateToken, async (req, res
   } catch (e) { console.error("extra scope send sms:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
+// GET /public/vehicle-evidence/:token   (NO login - the long random token is the key): the photos / videos of the new findings.
+// Same answer as the Vehicle Evidence report, so the website page /evidence/<token>?p=/extra-scope shows it in the same design.
+router.get("/public/vehicle-evidence/:token", async (req, res) => {
+  const token = clean(req.params.token);
+  if (!token || !/^[a-f0-9]{16,64}$/.test(token)) return res.status(404).json({ message: "Report not found" });
+  try {
+    const r = await pool.query(
+      `SELECT e.id, e.seq, e.data, e.evidence_sent_at AS "sentAt", j.job_no AS "jobNo", j.reg_no AS "regNo"
+         FROM job_extra_scope e JOIN job j ON j.id = e.job_id WHERE e.evidence_token = $1`, [token]);
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ message: "Report not found" });
+    const d = sanitize(row.data || {});
+    const files = (d.files || []).filter((x) => /^https?:\/\//i.test(x.url || "")).map((x, i) => ({
+      id: x.id || i, fileName: x.name || "", fileUrl: x.url, category: "EXTRA",
+      fileType: (/^video\//i.test(x.mime || "") || /\.(mp4|mov|webm)(\?|$)/i.test(x.url)) ? "VIDEO" : "IMAGE", itemId: null,
+    }));
+    res.set("X-Robots-Tag", "noindex");
+    res.set("Cache-Control", "private, no-store");
+    return res.json({
+      jobNo: row.jobNo, regNo: row.regNo, updatedAt: row.sentAt, evidenceMode: "UPLOAD_ONLY",
+      reportTitle: "Extra Job Scope Evidence", eyebrow: `Extra Job Scope${row.seq ? ` #${row.seq}` : ""}`,
+      moreDetails: (d.rootCauses || []).filter(Boolean).join("\n") || null,
+      items: [], damages: [], subConcerns: [], files,
+    });
+  } catch (e) { console.error("public extra evidence:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// POST /jobs/:id/scopes/:sid/send-evidence   { phone? }   -> the customer gets a link to the photos / videos of the new findings by SMS
+router.post("/jobs/:id/scopes/:sid/send-evidence", authenticateToken, async (req, res) => {
+  try {
+    const g = await openScope(req, res); if (!g) return;
+    const phone = clean(req.body?.phone);
+    if (phone && !toSriLankaNumber(phone)) return res.status(400).json({ message: "Enter a valid mobile number (07XXXXXXXX)" });
+    const d = sanitize(g.row.data || {});
+    if (!(d.files || []).length) return res.status(400).json({ message: "Upload the photos or videos first (they are saved automatically)" });
+    const app = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
+    if (!app) return res.status(500).json({ message: "The website address is not set (PUBLIC_APP_URL), the link cannot be made" });
+    const job = await loadJob(pool, g.jobId);
+    const cur = await pool.query("SELECT evidence_token FROM job_extra_scope WHERE id = $1", [g.sid]);
+    const token = cur.rows[0]?.evidence_token || randomBytes(24).toString("hex");
+    const link = `${app}/evidence/${token}?p=${encodeURIComponent(req.baseUrl || "/extra-scope")}`;   // the Vehicle Evidence page, in the same design
+    const text = `Photos / videos of the new findings for ${job.regNo}: ${link}`;
+    const trySms = async (to) => { try { return await sendSms(to, text, { kind: "extraEvidence" }); } catch (e) { console.error("extra scope evidence sms:", e.message); return { sent: false, error: "Could not send the SMS" }; } };
+    const sms = await trySms(phone || job.contactNumber);
+    if (sms?.sent) await pool.query("UPDATE job_extra_scope SET evidence_token = $2, evidence_sent_at = CURRENT_TIMESTAMP WHERE id = $1", [g.sid, token]);
+    return res.json({ sms });
+  } catch (e) { console.error("extra scope send evidence:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// The estimate document is sent without the letterhead pictures; the company letterhead (invoice_letterhead.jpg in this folder, the same picture the Estimate uses)
+// is put around it here: header and bottom bar repeat on every printed page.
+let LETTERHEAD_BG = "";
+try { LETTERHEAD_BG = `data:image/jpeg;base64,${fs.readFileSync(path.join(__dirname, "invoice_letterhead.jpg")).toString("base64")}`; }
+catch (e) { console.error("extra estimate page: invoice_letterhead.jpg not found - the estimate is shown without the letterhead:", e.message); }
+function withLetterhead(html, jobNo) {
+  const css = (html.match(/<style[^>]*>([\s\S]*?)<\/style>/i) || [])[1] || "";
+  const inner = ((html.match(/<div class="page">([\s\S]*)<\/div>\s*<\/div>\s*<\/body>/i) || [])[1]) || (html.match(/<body[^>]*>([\s\S]*)<\/body>/i) || [])[1] || html;
+  const bg = LETTERHEAD_BG;
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Estimate ${esc(jobNo)}</title><style>${css}
+@page{size:A4;margin:0}html,body{margin:0;background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.frame{width:100%;border-collapse:collapse;table-layout:fixed}.frame>thead>tr>td,.frame>tfoot>tr>td,.frame>tbody>tr>td{border:0;padding:0;background:none}
+${bg ? `.lhb{background:url(${bg}) no-repeat;width:100%;-webkit-print-color-adjust:exact;print-color-adjust:exact}.lhh{padding-top:15.9%;background-size:100% auto;background-position:top}.lhf{padding-top:4.1%;background-size:100% auto;background-position:bottom}` : ""}
+.frame .page{display:block;min-height:0;max-width:none;margin:0;padding:8px 5%}
+</style></head><body><table class="frame">${bg ? '<thead><tr><td><div class="lhb lhh"></div></td></tr></thead><tfoot><tr><td><div class="lhb lhf"></div></td></tr></tfoot>' : ""}<tbody><tr><td><div class="page">${inner}</div></td></tr></tbody></table></body></html>`;
+}
+
 // GET /public/estimate-data/:token   (NO login - the long random token is the key): the estimate document for the website page /estimate/<token>
 router.get("/public/estimate-data/:token", async (req, res) => {
   const token = clean(req.params.token);
@@ -354,7 +425,7 @@ router.get("/public/estimate-data/:token", async (req, res) => {
     const r = await pool.query("SELECT e.estimate_html AS html, j.job_no AS \"jobNo\" FROM job_extra_scope e JOIN job j ON j.id = e.job_id WHERE e.estimate_token = $1", [token]);
     if (!r.rows[0]?.html) return res.status(404).json({ message: "Estimate not found" });
     res.set("X-Robots-Tag", "noindex");
-    return res.json({ html: r.rows[0].html, jobNo: r.rows[0].jobNo });
+    return res.json({ html: withLetterhead(r.rows[0].html, r.rows[0].jobNo), jobNo: r.rows[0].jobNo });
   } catch (e) { console.error("public extra estimate data:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 // GET /public/estimate/:token   (the page itself, used when PUBLIC_APP_URL is not set)
@@ -365,7 +436,7 @@ router.get("/public/estimate/:token", async (req, res) => {
     const r = await pool.query("SELECT estimate_html FROM job_extra_scope WHERE estimate_token = $1", [token]);
     let html = r.rows[0]?.estimate_html;
     if (!html) return res.status(404).send("Estimate not found");
-    html = html.replace("<head>", `<head><meta name="viewport" content="width=device-width,initial-scale=1">`);
+    html = withLetterhead(html, "");
     res.set("Content-Type", "text/html; charset=utf-8");
     res.set("X-Robots-Tag", "noindex");
     res.set("Content-Security-Policy", "default-src 'none'; img-src * data:; style-src 'unsafe-inline'; font-src * data:");

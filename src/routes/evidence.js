@@ -21,6 +21,9 @@ dayjs.extend(utc);
 dayjs.extend(timezone);
 
 
+// the Review Team Inspection Sheet stage is skipped (see team_inspection.routes.js): the screens must not offer it. TEAM_REVIEW_REQUIRED=true brings it back.
+const TEAM_REVIEW_REQUIRED = String(process.env.TEAM_REVIEW_REQUIRED || "").toLowerCase() === "true";
+
 const router = express.Router();
 
 // The stage number of the evidence stage is per department (department.evidence_stage_no, default 7;
@@ -81,7 +84,7 @@ router.get("/evidence-department/:name", authenticateToken, async (req, res) => 
               COALESCE(has_internal_inspection, false) AS "hasInternalInspection", internal_inspection_stage_no AS "internalStageNo",
               COALESCE(has_job_activation, false) AS "hasJobActivation", job_activation_stage_no AS "activationStageNo",
               COALESCE(has_team_inspection, false) AS "hasTeamInspection", team_inspection_stage_no AS "teamInspectionStageNo",
-              COALESCE(has_team_review, false) AS "hasTeamReview", team_review_stage_no AS "teamReviewStageNo",
+              (COALESCE(has_team_review, false) AND ${TEAM_REVIEW_REQUIRED}) AS "hasTeamReview", team_review_stage_no AS "teamReviewStageNo",
               COALESCE(has_dept_transfer, false) AS "hasDeptTransfer", dept_transfer_stage_no AS "deptTransferStageNo",
               COALESCE(has_job_end, false) AS "hasJobEnd", job_end_stage_no AS "jobEndStageNo",
               COALESCE(has_handover_check, false) AS "hasHandoverCheck", handover_check_stage_no AS "handoverCheckStageNo",

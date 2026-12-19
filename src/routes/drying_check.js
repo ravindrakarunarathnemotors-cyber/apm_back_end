@@ -58,6 +58,32 @@ pool.query("ALTER TABLE job_drying_fluid ADD COLUMN IF NOT EXISTS part_id intege
   .then(() => pool.query("ALTER TABLE job_drying_fluid ADD COLUMN IF NOT EXISTS item_unit varchar(30)"))
   .then(() => pool.query("ALTER TABLE job_drying_fluid ADD COLUMN IF NOT EXISTS requested_at timestamp"))
   .catch((e) => console.error("job_drying_fluid item columns:", e.code, e.message));
+// "Not applicable": the CHECK constraints of the two row tables only know the old values. Each one is rebuilt once with the new value added to its list
+// (nothing to run by hand; a constraint that already has the value is left alone). The ALTER waits for the table lock only 3 s and is tried again later.
+async function allowCheckValue(table, column, value) {
+  const c = await pool.connect();
+  try {
+    await c.query("SET lock_timeout = '3s'");
+    const r = await c.query("SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE contype = 'c' AND conrelid = $1::regclass", [table]);
+    for (const x of r.rows) {
+      if (!new RegExp(`\\b${column}\\b`).test(x.def) || x.def.includes(`'${value}'`)) continue;
+      if (!x.def.includes("ARRAY[")) { console.error(`drying check constraint ${x.conname}: unknown form, add '${value}' by hand:`, x.def); continue; }
+      const def = x.def.replace("ARRAY[", `ARRAY['${value}'::text, `);
+      await c.query("BEGIN");
+      try { await c.query(`ALTER TABLE ${table} DROP CONSTRAINT "${x.conname}"`); await c.query(`ALTER TABLE ${table} ADD CONSTRAINT "${x.conname}" ${def}`); await c.query("COMMIT"); }
+      catch (e) { try { await c.query("ROLLBACK"); } catch (_) { /* ignore */ } throw e; }
+    }
+    return true;
+  } catch (e) { console.error(`drying check constraint (${table}.${column}):`, e.code, e.message); return false; }
+  finally { try { await c.query("RESET lock_timeout"); } catch (_) { /* ignore */ } c.release(); }
+}
+(async () => {
+  const todo = [["job_drying_filter", "action", "NA"], ["job_drying_fluid", "quality", "N/A"], ["job_drying_fluid", "fluid_level", "N/A"]];
+  for (let round = 1; round <= 4 && todo.length; round += 1) {
+    await new Promise((r) => setTimeout(r, round === 1 ? 6000 : 15000));   // after the other startup statements of this file
+    for (let i = 0; i < todo.length;) { if (await allowCheckValue(...todo[i])) todo.splice(i, 1); else i += 1; }
+  }
+})();
 // stock: what the stage took from the inventory (filters / fluids taken from an item) is remembered per row, so saving again never takes it twice
 for (const t of ["job_drying_fluid", "job_drying_filter"]) {
   pool.query(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS issued_part_id integer`)
@@ -75,6 +101,10 @@ pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS drying_req boole
     if (!had) await pool.query("UPDATE job_spare_part SET drying_approved_at = COALESCE(created_at, CURRENT_TIMESTAMP) WHERE drying_req = true AND drying_approved_at IS NULL");
   })
   .then(() => pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS drying_src boolean NOT NULL DEFAULT false"))   // job part lines written by the Drying Area (stock already moved there)
+  // which filter / fluid a request line belongs to (F:AIR, F:AC, L:<fluid id>) and the item that was first requested: when Inventory REPLACES the item of the line
+  // (Inventory > replace item) the line is still the same request, so the Drying Area must not ask for the original item again
+  .then(() => pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS drying_key varchar(40)"))
+  .then(() => pool.query("ALTER TABLE job_spare_part ADD COLUMN IF NOT EXISTS drying_orig_part integer"))
   .catch((e) => console.error("job_spare_part drying_src:", e.code, e.message));
 function loadInventory() {   // the inventory routes file holds postMovement (the file name differs between the machines)
   for (const n of ["./inventory.routes", "./inventory", "./Inventory"]) {
@@ -145,12 +175,13 @@ router.get("/store-alerts", authenticateToken, async (req, res) => {
 // the requested items of a job (Drying Area > Request from Logistic & Stock): WAITING (Inventory has not issued it) / ISSUED (ready to receive) / RECEIVED
 async function requestState(jobId, db = pool) {
   const r = await db.query(
-    `SELECT l.id, l.name, l.qty::float AS qty, l.part_id AS "partId", (l.issued_qty - l.returned_qty)::float AS issued, l.drying_received_at AS "receivedAt", l.drying_approved_at AS "approvedAt",
+    `SELECT l.id, l.name, l.qty::float AS qty, l.part_id AS "partId", (l.issued_qty - l.returned_qty)::float AS issued, l.drying_received_at AS "receivedAt", l.drying_approved_at AS "approvedAt", l.drying_key AS "key",
+            (l.drying_orig_part IS NOT NULL AND l.part_id IS DISTINCT FROM l.drying_orig_part) AS "replaced",
             (sp.logistics_updated_at IS NOT NULL) AS "logisticsDone"
        FROM job_spare_part l LEFT JOIN job_spare_parts sp ON sp.job_id = l.job_id
       WHERE l.job_id = $1 AND l.drying_req = true ORDER BY l.id`, [jobId]);
   const lines = r.rows.map((l) => ({
-    id: l.id, name: l.name, qty: l.qty, issued: l.issued, receivedAt: l.receivedAt, approved: Boolean(l.approvedAt),
+    id: l.id, name: l.name, key: l.key, replaced: l.replaced, qty: l.qty, issued: l.issued, receivedAt: l.receivedAt, approved: Boolean(l.approvedAt),
     status: l.receivedAt ? "RECEIVED" : (l.partId ? l.issued >= l.qty : l.logisticsDone) ? "ISSUED" : "WAITING",
   }));
   return { lines, canReceive: lines.some((l) => l.status === "ISSUED"), pending: lines.filter((l) => l.status !== "RECEIVED").length };
@@ -395,8 +426,8 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
     const fluidRowsOut = [];
     for (const f of master.rows) {
       const v = fluidIn.find((x) => toInt(x?.fluidId) === f.id) || {};
-      const quality = QUALITY.includes(v.quality) ? v.quality : null;
-      const level = LEVEL.includes(v.level) ? v.level : null;
+      const quality = QUALITY.includes(v.quality) ? v.quality : v.quality === "N/A" ? "N/A" : null;   // "N/A" = Not applicable (this fluid does not apply to the vehicle)
+      const level = LEVEL.includes(v.level) ? v.level : v.level === "N/A" ? "N/A" : null;
       const action = ACTION.includes(v.action) ? v.action : null;
       let litres = Number(v.litres);                       // any amount (e.g. 1 L top up), not only the old drop-down values
       if (!Number.isFinite(litres) || litres < 0 || litres > MAX_LITRES) litres = action ? DEFAULT_LITRES[action] : 0;
@@ -423,14 +454,16 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
     const filterRowsOut = [];
     for (const t of types.rows) {
       const v = filterIn.find((x) => x?.kind === t.kind) || {};
-      const action = v.action === "CLEANED" || v.action === "REPLACE" ? v.action : null;
+      const action = v.action === "CLEANED" || v.action === "REPLACE" || v.action === "NA" ? v.action : null;   // NA = Not applicable
       if (complete && !action) return bad(400, `Select Cleaned or Replace for ${t.label}`);
       let partId = null, partName = clean(v.partName), price = 0, source = null;
       const description = clean(v.description);
       let photo = clean(v.photo);
       if (description && description.length > 1000) return bad(400, "The description is too long");
       if (photo && (!/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(photo) || photo.length > PHOTO_MAX)) return bad(400, "The photo is not valid or too large");
-      if (action === "CLEANED") {
+      if (action === "NA") {
+        price = 0; source = "SERVICE"; partName = null; photo = null;
+      } else if (action === "CLEANED") {
         price = t.cp; source = "SERVICE"; partName = null; photo = null;
       } else if (action === "REPLACE") {
         const pid = toInt(v.partId);
@@ -443,16 +476,15 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
           price = Number.isNaN(m) ? 0 : m; source = "MANUAL";
           if (complete && !(price > 0)) return bad(400, `Enter the price of the ${t.label} (or select it from the stock)`);
           if (complete && !partName) return bad(400, `Enter the name of the ${t.label}`);
-        } else if (complete) {
-          return bad(400, `Select the ${t.label} from the stock, or add a manual price`);
         }
+        // no item picked here: the new filter is added in the Extra Job Scope window (its price is charged there), so a Replace without an item is allowed
       }
+      if (action === "REPLACE" && !source) source = "SERVICE";   // no item here: the new filter is added in Extra Job Scope
       const requested = action === "REPLACE" && v.requested === true;
       filterRowsOut.push({ kind: t.kind, action, partId, partName, price, source, description: action === "REPLACE" ? description : null, photo: action === "REPLACE" ? photo : null, requested });
     }
 
     if (complete) {
-      if (checked.size !== items.rowCount) return bad(400, "Tick every item of the exterior drying inspection");
       if (!goInspection) return bad(400, "Select Yes for “Go to Inspection”");
     }
 
@@ -466,10 +498,7 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
          saved_by = EXCLUDED.saved_by, updated_at = CURRENT_TIMESTAMP`,
       [jobId, goInspection, total, complete, userId]
     );
-    await client.query("DELETE FROM job_drying_result WHERE job_id = $1", [jobId]);
-    if (items.rows.length) {   // one round trip for the whole checklist (the DB is remote: every query costs ~250 ms)
-      await client.query("INSERT INTO job_drying_result (job_id, item_id, group_name, item_name, checked) SELECT $1, i.id, i.group_name, i.name, (i.id = ANY($2::int[])) FROM job_drying_item i WHERE i.id = ANY($3::int[])", [jobId, [...checked].map(Number).filter(Number.isFinite), items.rows.map((i) => i.id)]);
-    }
+    // the exterior drying checklist is no longer part of this stage: job_drying_result is left as it is (old jobs keep what was ticked)
 
     const prevFluid = new Map((await client.query("SELECT fluid_id, issued_part_id, issued_qty, issued_loc, requested_at FROM job_drying_fluid WHERE job_id = $1", [jobId])).rows.map((r) => [r.fluid_id, r]));
     const prevFilter = new Map((await client.query("SELECT kind, issued_part_id, issued_qty, issued_loc, requested_at FROM job_drying_filter WHERE job_id = $1", [jobId])).rows.map((r) => [r.kind, r]));
@@ -525,16 +554,22 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
     // REQUEST lines (Inventory > Spare Part Orders): what the washer asked from Logistic & Stock. Lines already issued / received are kept as they are.
     const wanted = filterRowsOut.filter((f) => f.action === "REPLACE" && f.requested);
     const wantedFluids = fluidRowsOut.filter((f) => f.requested);
-    const reqLines = [
-      ...wanted.map((f) => ({ name: String(f.partName || f.description || `${f.kind} filter`).slice(0, 200), partId: f.partId, qty: 1, price: f.partId ? (f.price === "" ? null : f.price) : (Number(f.price) || 0) })),
+    let reqLines = [
+      ...wanted.map((f) => ({ key: `F:${f.kind}`, name: String(f.partName || f.description || `${f.kind} filter`).slice(0, 200), partId: f.partId, qty: 1, price: f.partId ? (f.price === "" ? null : f.price) : (Number(f.price) || 0) })),
       // the fluid line carries its REAL charge (the same amount as the Charge on the Drying Area form): qty x unit price = the charge, so Inventory sees the real price
-      ...wantedFluids.map((f) => { const q = f.partId ? Math.max(1, Math.ceil(f.units > 0 ? f.units : 1)) : 1; return { name: `${f.partName || f.name} - ${f.action} ${f.litres} L`.slice(0, 200), partId: f.partId, qty: q, price: Math.round(((Number(f.amount) || 0) / q) * 100) / 100 }; }),   // job_spare_part.qty is a whole number >= 1 (the exact litres are in the line name)   // job_spare_part.qty is a whole number >= 1 (the exact litres are in the line name)
+      ...wantedFluids.map((f) => { const q = f.partId ? Math.max(1, Math.ceil(f.units > 0 ? f.units : 1)) : 1; return { key: `L:${f.id}`, name: `${f.partName || f.name} - ${f.action} ${f.litres} L`.slice(0, 200), partId: f.partId, qty: q, price: Math.round(((Number(f.amount) || 0) / q) * 100) / 100 }; }),   // job_spare_part.qty is a whole number >= 1 (the exact litres are in the line name)   // job_spare_part.qty is a whole number >= 1 (the exact litres are in the line name)
     ];
     // what Inventory already has as request lines (before this save): any line that is NEW or CHANGED (e.g. 1.25 L -> 2 L renames the line) goes out as a push notification
-    const beforeNames = new Set((await client.query("SELECT name FROM job_spare_part WHERE job_id = $1 AND drying_req = true", [jobId])).rows.map((r) => r.name));
+    const existing = (await client.query("SELECT name, drying_key AS key, part_id, drying_orig_part AS orig, (issued_qty - returned_qty)::float AS out, drying_received_at AS rec FROM job_spare_part WHERE job_id = $1 AND drying_req = true", [jobId])).rows;
+    const beforeNames = new Set(existing.map((r) => r.name));
+    // a line Inventory already acted on (replaced the item, issued it, or the washer received it) belongs to Inventory: the form never rewrites or re-requests it
+    const lockedKeys = new Set(existing.filter((r) => r.key && (r.rec || r.out > 0 || (r.orig && r.part_id !== r.orig))).map((r) => r.key));
+    const wantKeys = new Set(reqLines.map((x) => x.key));
+    const protectKeys = [...lockedKeys].filter((k) => wantKeys.has(k));
+    reqLines = reqLines.filter((x) => !lockedKeys.has(x.key));
     const changedLines = reqLines.filter((x) => !beforeNames.has(x.name));
     const wasUpdate = beforeNames.size > 0;
-    await client.query("DELETE FROM job_spare_part WHERE job_id = $1 AND drying_req = true AND issued_qty = 0 AND NOT (name = ANY($2::text[]))", [jobId, reqLines.map((x) => x.name)]);
+    await client.query("DELETE FROM job_spare_part WHERE job_id = $1 AND drying_req = true AND issued_qty = 0 AND NOT (name = ANY($2::text[])) AND NOT (COALESCE(drying_key, '') = ANY($3::text[]))", [jobId, reqLines.map((x) => x.name), protectKeys]);
     if (reqLines.length) {
       await client.query("INSERT INTO job_spare_parts (job_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM job_spare_parts WHERE job_id = $1)", [jobId]);
       // the request reaches Logistic & Stock: the order shows as "waiting for Logistics" (dashboard count + Spare Part Orders > Waiting) until they update it
@@ -543,19 +578,19 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
       for (const x of reqLines) {
         if (haveNames.has(x.name)) {   // a line that was sent earlier: refresh its price (and qty while nothing is reserved / issued), so it never shows an old / zero price
           if (x.price !== null && x.price !== undefined && x.price !== "") {
-            await client.query("UPDATE job_spare_part SET unit_price = $3::numeric, qty = CASE WHEN issued_qty = 0 AND reserved_qty = 0 THEN GREATEST(1, CEIL($4::numeric))::int ELSE qty END, updated_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND drying_req = true AND name = $2", [jobId, x.name, x.price, x.qty]);
+            await client.query("UPDATE job_spare_part SET unit_price = $3::numeric, qty = CASE WHEN issued_qty = 0 AND reserved_qty = 0 THEN GREATEST(1, CEIL($4::numeric))::int ELSE qty END, drying_key = COALESCE(drying_key, $5), drying_orig_part = COALESCE(drying_orig_part, part_id), updated_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND drying_req = true AND name = $2", [jobId, x.name, x.price, x.qty, x.key]);
           }
           continue;
         }
         if (x.partId) {
           await client.query(
-            `INSERT INTO job_spare_part (job_id, part_id, name, brand, quality, qty, unit_price, price_source, stock_status, created_by, drying_src, drying_req)
-             SELECT $1, p.id, $5, p.brand, p.quality, GREATEST(1, CEIL($3::numeric))::int, COALESCE($6::numeric, 0), 'CATALOG', 'UNKNOWN', $2, true, true FROM spare_part p WHERE p.id = $4`,
-            [jobId, userId, x.qty, x.partId, x.name, x.price]);
+            `INSERT INTO job_spare_part (job_id, part_id, name, brand, quality, qty, unit_price, price_source, stock_status, created_by, drying_src, drying_req, drying_key, drying_orig_part)
+             SELECT $1, p.id, $5, p.brand, p.quality, GREATEST(1, CEIL($3::numeric))::int, COALESCE($6::numeric, 0), 'CATALOG', 'UNKNOWN', $2, true, true, $7, p.id FROM spare_part p WHERE p.id = $4`,
+            [jobId, userId, x.qty, x.partId, x.name, x.price, x.key]);
         } else {
           await client.query(
-            `INSERT INTO job_spare_part (job_id, name, qty, unit_price, price_source, stock_status, created_by, drying_src, drying_req) VALUES ($1, $2, $3, $4, 'MANUAL', 'UNKNOWN', $5, true, true)`,
-            [jobId, x.name, x.qty, Number(x.price) || 0, userId]);
+            `INSERT INTO job_spare_part (job_id, name, qty, unit_price, price_source, stock_status, created_by, drying_src, drying_req, drying_key) VALUES ($1, $2, $3, $4, 'MANUAL', 'UNKNOWN', $5, true, true, $6)`,
+            [jobId, x.name, x.qty, Number(x.price) || 0, userId, x.key]);
         }
       }
     }
@@ -780,5 +815,23 @@ router.patch("/drying-items/:id", authenticateToken, requirePermission("dryingch
     return res.status(500).json({ message: "Server error" });
   }
 });
+
+// Inventory > replace item on a Drying Area REQUEST line (drying_key F:<kind> / L:<fluidId>): the filter / fluid of the Drying Area form takes the new item,
+// so the form, the invoice and the Extra Job Scope window follow. Runs inside the caller's transaction. -> true when a row was changed
+router.applyReplacedItem = async (client, jobId, key, part) => {
+  let m;
+  if ((m = /^F:(.+)$/.exec(String(key || "")))) {
+    const u = await client.query("UPDATE job_drying_filter SET part_id = $3, part_name = $4, price = $5, price_source = 'CATALOG' WHERE job_id = $1 AND kind = $2 AND action = 'REPLACE'", [jobId, m[1], part.id, part.name, part.price]);
+    return u.rowCount > 0;
+  }
+  if ((m = /^L:(\d+)$/.exec(String(key || "")))) {
+    const f = (await client.query("SELECT j.litres::float AS litres, d.pack_litres::float AS pack FROM job_drying_fluid j JOIN drying_fluid d ON d.id = j.fluid_id WHERE j.job_id = $1 AND j.fluid_id = $2 AND j.action IS NOT NULL AND j.action <> 'None'", [jobId, Number(m[1])])).rows[0];
+    if (!f) return false;
+    const amount = itemFluidAmount(f.litres, part.price, part.unit, f.pack);
+    const u = await client.query("UPDATE job_drying_fluid SET part_id = $3, part_name = $4, item_price = $5, item_unit = $6, amount = $7 WHERE job_id = $1 AND fluid_id = $2", [jobId, Number(m[1]), part.id, part.name, part.price, part.unit || null, amount]);
+    return u.rowCount > 0;
+  }
+  return false;
+};
 
 module.exports = router;

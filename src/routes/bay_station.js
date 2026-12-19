@@ -144,6 +144,12 @@ const JOBCHECK_PENDING = `(COALESCE((to_jsonb(d)->>'has_job_check')::boolean, fa
                    AND NULLIF(to_jsonb(d)->>'job_check_stage_no', '') IS NOT NULL
                    AND j.current_stage_no = (to_jsonb(d)->>'job_check_stage_no')::int)`;
 
+// Wash: "Team Self-Inspection" (team check stage) is completed on the bay laptop when Work finished is pressed, before the bay is freed.
+// Pending while the job is AT that stage (department.has_team_check / team_check_stage_no).
+const TEAMCHECK_PENDING = `(COALESCE((to_jsonb(d)->>'has_team_check')::boolean, false)
+                   AND NULLIF(to_jsonb(d)->>'team_check_stage_no', '') IS NOT NULL
+                   AND j.current_stage_no = (to_jsonb(d)->>'team_check_stage_no')::int)`;
+
 // Job Activation (consultant, right after Customer Approval): the job can start in the bay only after the activation is done.
 const ACTIVATED = `(NOT COALESCE((to_jsonb(d)->>'has_job_activation')::boolean, false)
                    OR EXISTS (SELECT 1 FROM job_activation ja WHERE ja.job_id = j.id AND ja.activated_at IS NOT NULL))`;
@@ -163,7 +169,7 @@ const JOBS_SQL = (alloc) => `
          trim(concat(u.first_name, ' ', u.last_name)) AS "consultantName", u.mobile AS "consultantMobile",
          v.vehicle_type AS "vehicleType", v.year_of_manufacture AS year, v.colour, v.mileage_km AS mileage,
          w.started_at AS "startedAt", w.on_hold_at AS "holdAt", w.hold_reason AS "holdReason", COALESCE(w.held_seconds, 0) AS "heldSeconds",
-         ${READY} AS approved, ${WAITING_FOR} AS "waitingFor", (${READY} AND ${INSPECTION_PENDING}) AS "needsInspection", (${READY} AND ${JOBCHECK_PENDING}) AS "needsJobCheck"
+         ${READY} AS approved, ${WAITING_FOR} AS "waitingFor", (${READY} AND ${INSPECTION_PENDING}) AS "needsInspection", (${READY} AND ${JOBCHECK_PENDING}) AS "needsJobCheck", (w.started_at IS NOT NULL AND ${TEAMCHECK_PENDING}) AS "needsTeamCheck"
     FROM (${alloc}) x
     JOIN job j ON j.id = x.job_id
     JOIN customer c ON c.id = j.customer_id
@@ -376,15 +382,16 @@ const notifyConsultantFinished = async (jobId) => {
   try {
     const r = await pool.query(
       `SELECT j.job_no AS "jobNo", j.reg_no AS "regNo", j.consultant_id AS "consultantId",
-              (SELECT b.name FROM department_bay b JOIN job_bay_work w ON w.bay_id = b.id WHERE w.job_id = j.id) AS bay
-         FROM job j WHERE j.id = $1`, [jobId]);
+              (SELECT b.name FROM department_bay b JOIN job_bay_work w ON w.bay_id = b.id WHERE w.job_id = j.id) AS bay,
+              (COALESCE((to_jsonb(d)->>'has_team_check')::boolean, false) AND NULLIF(to_jsonb(d)->>'team_check_stage_no', '') IS NOT NULL AND j.current_stage_no > (to_jsonb(d)->>'team_check_stage_no')::int) AS "teamDone"
+         FROM job j LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
     const x = r.rows[0];
     if (!x?.consultantId) return;
     const send = push();
     if (!send) { console.error("bay station finish push: the push file (exports sendPushToUser) was not found in this folder"); return; }
     await send(x.consultantId, {
       title: "Work finished in the bay",
-      body: `${x.regNo} (${x.jobNo}) is finished${x.bay ? ` in ${x.bay}` : ""}. Team Self-Inspection is ready.`,
+      body: `${x.regNo} (${x.jobNo}) is finished${x.bay ? ` in ${x.bay}` : ""}. ${x.teamDone ? "The team completed the Team Self-Inspection. Please check the job." : "Team Self-Inspection is ready."}`,
       url: process.env.BAY_FINISH_PUSH_URL || "/job-dashboard",
       tag: `bay-finished-${jobId}`,
     });

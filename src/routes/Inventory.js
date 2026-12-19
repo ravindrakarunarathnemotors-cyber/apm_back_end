@@ -511,7 +511,7 @@ router.post("/inventory/movements", authenticateToken, async (req, res) => {
     await client.query("BEGIN");
     await postMovement(client, {
       partId, locationId, type, qty: signed, unitCost: cost, sellPrice: Number.isNaN(sellPrice) ? 0 : sellPrice, jobId: toInt(b.jobId) || null, refNo: clean(b.refNo)?.slice(0, 60) || null, note, userId: currentUserId(req),
-      technician: clean(b.technician)?.slice(0, 80) || null, batchNo: clean(b.batchNo)?.slice(0, 60) || null, expiry: clean(b.expiryDate) || null,
+      technician: clean(b.technician)?.slice(0, 80) || null, signature: type === "ISSUE" ? cleanSignature(b.technicianSignature) : null, batchNo: clean(b.batchNo)?.slice(0, 60) || null, expiry: clean(b.expiryDate) || null,
     });
     await client.query("COMMIT");
     return res.status(201).json({ message: "Stock updated" });
@@ -664,7 +664,7 @@ router.get("/inventory/quotes", authenticateToken, async (req, res) => {
   const pending = req.query.status !== "all";
   try {
     const r = await pool.query(
-      `SELECT q.id, q.job_id AS "jobId", j.job_no AS "jobNo", j.reg_no AS "regNo", q.photo_url AS "photoUrl", q.description, q.status,
+      `SELECT q.id, q.job_id AS "jobId", j.job_no AS "jobNo", j.reg_no AS "regNo", q.photo_url AS "photoUrl", q.description, q.qty::float AS qty, q.status,
               q.quoted_price::float AS "quotedPrice", q.quoted_note AS "quotedNote", q.quoted_at AS "quotedAt", q.created_at AS "createdAt", (SELECT e.seq FROM job_extra_scope e WHERE e.id = q.extra_scope_id) AS "extraSeq", (SELECT e.status FROM job_extra_scope e WHERE e.id = q.extra_scope_id) AS "extraStatus"
        FROM job_spare_quote q JOIN job j ON j.id = q.job_id
        WHERE ($1::boolean = false OR q.status <> 'QUOTED') AND NOT ${customerProvides('q.job_id', '-q.id')} ORDER BY q.id DESC LIMIT 200`, [pending]);
@@ -688,15 +688,16 @@ router.put("/inventory/quotes/:id", authenticateToken, async (req, res) => {
 // A third-party quotation the company orders and receives into Inventory: the quotation is REPLACED by the chosen inventory item
 // (a normal spare part line of the job, priced from the item) and can then be issued to the technician like any other part.
 router.post("/inventory/quotes/:id/replace", authenticateToken, async (req, res) => {
-  const id = toInt(req.params.id), partId = toInt(req.body?.partId), qty = clean(req.body?.qty) === null ? 1 : toQty(req.body.qty);
+  const id = toInt(req.params.id), partId = toInt(req.body?.partId), wantQty = clean(req.body?.qty) === null ? null : toQty(req.body.qty);
   if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid quotation" });
   if (!Number.isInteger(partId)) return res.status(400).json({ message: "Select the inventory item" });
-  if (Number.isNaN(qty) || qty <= 0) return res.status(400).json({ message: "Enter a valid quantity" });
+  if (wantQty !== null && (Number.isNaN(wantQty) || wantQty <= 0)) return res.status(400).json({ message: "Enter a valid quantity" });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const q = (await client.query("SELECT id, job_id AS \"jobId\", extra_scope_id AS \"extraScopeId\" FROM job_spare_quote WHERE id = $1 FOR UPDATE", [id])).rows[0];
+    const q = (await client.query("SELECT id, job_id AS \"jobId\", extra_scope_id AS \"extraScopeId\", qty::float AS qty FROM job_spare_quote WHERE id = $1 FOR UPDATE", [id])).rows[0];
     if (!q) throw fail(404, "Quotation not found (it may already be replaced)");
+    const qty = wantQty ?? (Number(q.qty) > 0 ? Number(q.qty) : 1);   // no quantity given: the quantity of the request
     const x = (await client.query("SELECT id, name, brand, quality, price::float AS price, is_active AS \"isActive\" FROM spare_part WHERE id = $1", [partId])).rows[0];
     if (!x) throw fail(404, "Item not found");
     if (!x.isActive) throw fail(400, "This item is not active");
@@ -734,6 +735,77 @@ router.get("/inventory/movements", authenticateToken, async (req, res) => {
        ORDER BY m.id DESC LIMIT 300`, [type, q]);
     return res.json(r.rows);
   } catch (e) { console.error("ledger:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+/* ===================== replace the item of a spare part line that is not issued ===================== */
+// POST /inventory/jobs/:jobId/parts/:lineId/replace-item { partId }
+// The line (main job or Extra Job Scope) is given ANOTHER inventory item: name, brand, quality and price come from the new item.
+// Only while nothing of the line is issued or reserved. The invoice is rebuilt from the job lines when it is opened, so it changes with the line
+// (an invoice that already has a payment is locked: the payment is voided first).
+router.post("/inventory/jobs/:jobId/parts/:lineId/replace-item", authenticateToken, async (req, res) => {
+  const jobId = toInt(req.params.jobId), lineId = toInt(req.params.lineId), partId = toInt(req.body?.partId);
+  if (!Number.isInteger(jobId) || !Number.isInteger(lineId)) return res.status(400).json({ message: "Invalid request" });
+  if (!Number.isInteger(partId)) return res.status(400).json({ message: "Select the inventory item" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const l = (await client.query(
+      `SELECT l.id, l.part_id AS "partId", l.name, l.qty::float AS qty, l.unit_price::float AS "unitPrice", l.reserved_qty::float AS reserved, l.issued_qty::float AS issued, l.returned_qty::float AS returned,
+              l.extra_scope_id AS "extraScopeId", l.extra_item_id AS "extraItemId", l.drying_key AS "dryingKey"
+       FROM job_spare_part l WHERE l.id = $1 AND l.job_id = $2 FOR UPDATE`, [lineId, jobId])).rows[0];
+    if (!l) throw fail(404, "Spare part line not found");
+    if (l.issued - l.returned > 0) throw fail(409, "This part is already issued to the job. Return it to stock first, then replace it.");
+    if (l.reserved > 0) throw fail(409, "This part is reserved. Release the reservation first, then replace it.");
+    if (l.partId === partId) throw fail(400, "This item is already on the line. Choose a different item.");
+    const x = (await client.query("SELECT id, name, brand, quality, unit, price::float AS price, is_active AS \"isActive\" FROM spare_part WHERE id = $1", [partId])).rows[0];
+    if (!x) throw fail(404, "Item not found");
+    if (!x.isActive) throw fail(400, "This item is not active");
+    // the invoice of the job (root job) must still be open
+    const pay = (await client.query(
+      `WITH RECURSIVE up AS (
+         SELECT id, source_job_id, 0 AS depth FROM job WHERE id = $1
+         UNION ALL SELECT j.id, j.source_job_id, up.depth + 1 FROM job j JOIN up ON j.id = up.source_job_id WHERE up.depth < 10)
+       SELECT i.status, (SELECT COUNT(*)::int FROM invoice_payment p WHERE p.invoice_id = i.id AND p.voided_at IS NULL) AS paid
+       FROM invoice i WHERE i.job_id IN (SELECT id FROM up) LIMIT 1`, [jobId]).catch(() => ({ rows: [] }))).rows[0];
+    if (pay && (pay.status === "PAID" || pay.paid > 0)) throw fail(409, "The job invoice already has a payment, so its items are locked. Void the payment first, then replace the item.");
+    const avail = Number((await client.query("SELECT COALESCE(SUM(qty_on_hand - qty_reserved), 0)::float AS a FROM stock_balance WHERE part_id = $1", [partId])).rows[0].a) || 0;
+    const status = avail > 0 ? "IN_STOCK" : "OUT_OF_STOCK";
+    await client.query(
+      `UPDATE job_spare_part SET part_id = $2, name = $3, brand = $4, quality = $5, unit_price = $6, price_source = 'CATALOG', stock_status = $7,
+              issued_qty = 0, returned_qty = 0, reserved_qty = 0, reserve_location_id = NULL, issue_location_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [lineId, x.id, x.name, x.brand, x.quality, x.price, status]);
+    if (l.extraScopeId && l.extraItemId != null) {     // the same item inside the Extra Job Scope, so its estimate / invoice lines follow
+      const row = (await client.query("SELECT data FROM job_extra_scope WHERE id = $1 FOR UPDATE", [l.extraScopeId])).rows[0];
+      const d = row?.data;
+      if (d && Array.isArray(d.parts)) {
+        d.parts = d.parts.map((p) => (String(p.id) === String(l.extraItemId) ? { ...p, partId: x.id, name: x.name, brand: x.brand || "", quality: x.quality || "", unitPrice: x.price, source: "CATALOG", stock: avail > 0 ? "IN_STOCK" : "OUT_OF_STOCK" } : p));
+        await client.query("UPDATE job_extra_scope SET data = $2::jsonb WHERE id = $1", [l.extraScopeId, JSON.stringify(d)]);
+      }
+    }
+    // a Wash Drying Area filter request (drying_key "F:<kind>"): the filter of the Drying Area form takes the new item too (name, price), so the form and the invoice follow
+    let dryingFilter = false;
+    if (/^[FL]:/.test(String(l.dryingKey || ""))) {      // F:<filter kind> or L:<fluid id>
+      await client.query("SAVEPOINT dry_filter");
+      try {
+        let dc = null;
+        for (const q of ["./drying_check", "./drying_check.routes"]) { try { dc = require(q); break; } catch (e) { if (e.code !== "MODULE_NOT_FOUND") throw e; } }
+        if (dc?.applyReplacedItem) dryingFilter = await dc.applyReplacedItem(client, jobId, l.dryingKey, x);
+        else console.error("replace item (drying): add applyReplacedItem to drying_check.js");
+      } catch (e) { await client.query("ROLLBACK TO SAVEPOINT dry_filter"); console.error("replace item (drying filter):", e.code, e.message); }
+    }
+    await client.query("UPDATE job_spare_parts SET logistics_updated_at = COALESCE(logistics_updated_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE job_id = $1", [jobId]);
+    await client.query("COMMIT");
+    if (dryingFilter) {      // the Wash invoice (its Drying Area lines) is rebuilt from the filters
+      try { const w = require("./wash_invoice.helper"); const r = await w.syncWashInvoice(jobId, currentUserId(req)); if (!r?.ok) console.error("replace item (wash invoice):", r?.reason); }
+      catch (e) { console.error("replace item (wash invoice):", e.message); }
+    }
+    return res.json({ message: "Replaced", line: { id: lineId, partId: x.id, name: x.name, brand: x.brand, quality: x.quality, qty: l.qty, unitPrice: x.price, oldName: l.name, oldPrice: l.unitPrice, available: avail } });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
+    if (e.expose) return res.status(e.status).json({ message: e.message });
+    console.error("replace item:", e.code, e.message);
+    return res.status(500).json({ message: "Server error" });
+  } finally { client.release(); }
 });
 
 /* ===================== job card <-> stock : reserve / release / issue / return ===================== */

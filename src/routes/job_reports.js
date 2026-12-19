@@ -25,7 +25,7 @@ const ensure = () => (ready ||= pool.query(`
 async function reportsOf(ids) {
   const r = await pool.query(
     `SELECT j.id, j.job_no AS "jobNo", d.name AS department,
-            EXISTS (SELECT 1 FROM job_inspection_sheet s WHERE s.job_id = j.id) AS sheet,
+            (EXISTS (SELECT 1 FROM job_inspection_sheet s WHERE s.job_id = j.id) OR d.name ILIKE 'mechanic%') AS sheet,   -- a Mechanical job always has its inspection sheet (blank until it is filled in and saved)
             a.estimate_token AS "tokAny", a.estimate_token_full AS "tokFull", a.estimate_token_approved AS "tokApproved", a.decision,
             (a.parts_by = 'CLIENT' AND jsonb_array_length(COALESCE(a.client_parts, '[]'::jsonb)) > 0) AS "clientParts", a.client_parts_token AS "partsToken",
             (SELECT json_build_object('no', i.invoice_no, 'status', i.status) FROM invoice i WHERE i.job_id = j.id LIMIT 1) AS invoice,
