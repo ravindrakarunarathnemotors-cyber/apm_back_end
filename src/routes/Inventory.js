@@ -631,14 +631,17 @@ router.get("/inventory/spare-orders", authenticateToken, async (req, res) => {
               COALESCE(it.lines, '[]'::json) AS lines,
               COALESCE(it.total, 0)::float AS total, COALESCE(it.issued_value, 0)::float AS "issuedValue",
               (SELECT COUNT(*) FROM job_spare_quote q WHERE q.job_id = j.id AND q.status <> 'QUOTED' AND NOT ${customerProvides('q.job_id', '-q.id')})::int AS "pendingQuotes",
-              (SELECT CASE WHEN z.ca = 'APPROVED' OR z.dr = 'APPROVED' THEN 'APPROVED' ELSE COALESCE(z.ca, z.dr) END
+              (SELECT CASE WHEN z.ca = 'APPROVED' OR z.dr = 'APPROVED' OR z.ea = 'APPROVED' THEN 'APPROVED' ELSE COALESCE(z.ca, z.dr) END
                  FROM (SELECT
                          (SELECT CASE WHEN a.decision IS NOT NULL OR a.completed_at IS NOT NULL THEN 'APPROVED' ELSE 'PENDING' END
                             FROM job_customer_approval a WHERE a.job_id = j.id) AS ca,
                          -- Wash: the washer marks "customer approved" when a Drying Area request is sent (those lines carry drying_approved_at)
                          (SELECT CASE WHEN COUNT(*) = 0 THEN NULL
                                       WHEN COUNT(*) FILTER (WHERE (to_jsonb(d)->>'drying_approved_at') IS NULL) = 0 THEN 'APPROVED' ELSE 'PENDING' END
-                            FROM job_spare_part d WHERE d.job_id = j.id AND COALESCE((to_jsonb(d)->>'drying_req')::boolean, false)) AS dr) z) AS "approval"
+                            FROM job_spare_part d WHERE d.job_id = j.id AND COALESCE((to_jsonb(d)->>'drying_req')::boolean, false)) AS dr,
+                         -- Extra Job Scope window: an item reaches Inventory only after the customer approved it (Wash: "Customer approved" button), so such a line makes the job approved
+                         (SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE 'APPROVED' END
+                            FROM job_spare_part e WHERE e.job_id = j.id AND COALESCE((to_jsonb(e)->>'from_invoice')::boolean, false)) AS ea) z) AS "approval"
        FROM job_spare_parts sp
        JOIN job j ON j.id = sp.job_id JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id
        LEFT JOIN LATERAL (

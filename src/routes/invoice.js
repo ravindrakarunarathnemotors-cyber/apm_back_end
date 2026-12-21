@@ -104,6 +104,11 @@ const DDL = [
   `ALTER TABLE IF EXISTS public.job_spare_part ADD COLUMN IF NOT EXISTS added_from_job integer`,   // the job (department) whose Extra Job Scope window ordered the item (the item itself belongs to the main job)
   `ALTER TABLE IF EXISTS public.job_spare_quote ADD COLUMN IF NOT EXISTS added_from_job integer`,
   `ALTER TABLE IF EXISTS public.job_spare_quote ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS qty integer NOT NULL DEFAULT 1`,   // a third party item requested in the Extra Job Scope window: priced by Inventory, charged on the invoice only
+  `CREATE TABLE IF NOT EXISTS public.extra_item_approval (id serial PRIMARY KEY, job_id integer NOT NULL, from_job integer, part_id integer NOT NULL, name text NOT NULL, brand text, qty numeric(14,2) NOT NULL, unit_price numeric(14,2), created_by integer, created_at timestamptz NOT NULL DEFAULT now())`,   // inventory items typed in the Extra Job Scope window of a department that needs the customer's approval first: Inventory is asked only when the item is approved
+  `ALTER TABLE public.extra_item_approval ALTER COLUMN part_id DROP NOT NULL, ADD COLUMN IF NOT EXISTS kind varchar(10) NOT NULL DEFAULT 'PART', ADD COLUMN IF NOT EXISTS description text`,   // repairs / other items wait for the approval too (part_id empty)
+  `CREATE INDEX IF NOT EXISTS extra_item_approval_job_idx ON public.extra_item_approval (job_id)`,
+  `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS extra_work boolean NOT NULL DEFAULT false`,
+  `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS base_unit numeric(14,2), ADD COLUMN IF NOT EXISTS own_markup numeric(7,2)`,   // an Extra Job Scope repair: its price BEFORE the margin, and the item's own margin % (empty = the job's repair %)   // a repair / other item added in the Extra Job Scope window: the Bay board lists it
   `CREATE TABLE IF NOT EXISTS public.extra_parts_pending (job_id integer PRIMARY KEY, items jsonb NOT NULL DEFAULT '[]'::jsonb, updated_at timestamptz NOT NULL DEFAULT now())`,   // spare part changes of the Extra Job Scope window that Inventory has not been told about yet
   `ALTER TABLE IF EXISTS public.job_spare_part ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false`,   // an inventory item added in the Extra Job Scope window: not part of the Customer Approval estimate
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS spare_key varchar(60)`,   // which job spare part line this item is (P<id> = job_spare_part, E<scope>:<item> = Extra Job Scope): shows whether Inventory issued it   // the item was typed in by hand (repair item / spare part not from the lists)
@@ -506,20 +511,29 @@ async function extraLines(db, jobId) {
  
 async function replaceLines(db, invoiceId, source, lines) {
   // the lines are rebuilt from the approved statement; the discount given to an item stays with that item (matched by kind + description + occurrence)
-  const keep = new Map((await db.query("SELECT line_key, disc_mode, disc_value::float AS v FROM invoice_line WHERE invoice_id = $1 AND source = $2 AND line_key IS NOT NULL AND disc_value > 0", [invoiceId, source])).rows.map((x) => [x.line_key, x]));
-  await db.query("DELETE FROM invoice_line WHERE invoice_id = $1 AND source = $2", [invoiceId, source]);
+  // one DELETE ... RETURNING (keeps the item discounts) and ONE multi-row INSERT: the old code made one round trip per line, which is slow when the database is not on the same machine
+  const keep = new Map((await db.query("DELETE FROM invoice_line WHERE invoice_id = $1 AND source = $2 RETURNING line_key, disc_mode, disc_value::float AS v", [invoiceId, source]))
+    .rows.filter((x) => x.line_key && x.v > 0).map((x) => [x.line_key, x]));
   const gone = new Set((await db.query("SELECT line_key FROM invoice_line_removed WHERE invoice_id = $1", [invoiceId]).catch(() => ({ rows: [] }))).rows.map((x) => x.line_key));   // removed by the user: not added again
   let n = source === "EXTRA" ? 1000 : /^X\d/.test(source) ? 1500 : /^L\d/.test(source) ? 500 : 0;
   const seen = new Map();
+  const c = { kind: [], desc: [], qty: [], unit: [], amt: [], ord: [], key: [], dm: [], dv: [], man: [], sk: [] };
   for (const l of lines) {
     n += 1;
     const base = `${source}|${l.kind}|${l.description}`;
     const occ = (seen.get(base) || 0) + 1; seen.set(base, occ);
     const key = `${base}|${occ}`, d = keep.get(key);
     if (gone.has(key)) continue;
-    await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, line_key, disc_mode, disc_value, is_manual, spare_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-      [invoiceId, source, l.kind, l.description, l.qty, r2(l.amount / (l.qty || 1)), l.amount, n, key, d ? d.disc_mode : "AMOUNT", d ? d.v : 0, Boolean(l.manual), l.spareKey || null]);
+    c.kind.push(l.kind); c.desc.push(l.description); c.qty.push(l.qty); c.unit.push(r2(l.amount / (l.qty || 1))); c.amt.push(l.amount); c.ord.push(n);
+    c.key.push(key); c.dm.push(d ? d.disc_mode : "AMOUNT"); c.dv.push(d ? d.v : 0); c.man.push(Boolean(l.manual)); c.sk.push(l.spareKey || null);
   }
+  if (!c.kind.length) return;
+  await db.query(
+    `INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, line_key, disc_mode, disc_value, is_manual, spare_key)
+     SELECT $1, $2, t.kind, t.d, t.q, t.u, t.a, t.o, t.k, t.dm, t.dv, t.m, t.sk
+       FROM unnest($3::text[], $4::text[], $5::numeric[], $6::numeric[], $7::numeric[], $8::int[], $9::text[], $10::text[], $11::numeric[], $12::boolean[], $13::text[]) AS t(kind, d, q, u, a, o, k, dm, dv, m, sk)
+      ORDER BY t.o`,
+    [invoiceId, source, c.kind, c.desc, c.qty, c.unit, c.amt, c.ord, c.key, c.dm, c.dv, c.man, c.sk]);
 }
  
 // creates the invoice of the job when the Customer Approval stage is completed (nothing happens if it exists, or for a transferred job)
@@ -628,16 +642,33 @@ async function view(db, rootId, saleId = null) {
     bank: cfg.showBank && (cfg.bankName || cfg.bankAccountNo) ? { name: cfg.bankName, accountName: cfg.bankAccountName, accountNo: cfg.bankAccountNo, branch: cfg.bankBranch } : null,
   };
   // purchaser / supply details of the TAX invoice: what was typed on the invoice, else the TIN and address saved for the customer (name, tele and odometer default to the job's on the screen / document)
-  const tdr = (await db.query(`SELECT tax_buyer_tin AS "buyerTin", tax_buyer_name AS "buyerName", tax_buyer_address AS "buyerAddress", tax_buyer_tel AS "buyerTel", tax_odo AS odo, tax_place AS place,
-      COALESCE(sale_customer_id, (SELECT customer_id FROM job WHERE id = invoice.job_id)) AS cid FROM invoice WHERE id = $1`, [inv.id]).catch(() => ({ rows: [] }))).rows[0] || {};
-  const prof = tdr.cid ? (await db.query("SELECT tin, address FROM customer_tax_profile WHERE customer_id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0] || {} : {};
-  const custAddr = tdr.cid ? (await db.query("SELECT NULLIF(btrim(address), '') AS a FROM customer WHERE id = $1", [tdr.cid]).catch(() => ({ rows: [] }))).rows[0]?.a : null;   // the address typed at the customer registration
-  const removedLines = (await db.query("SELECT COUNT(*)::int AS n FROM invoice_line_removed WHERE invoice_id = $1", [inv.id]).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n;   // estimate items taken off this invoice
+  const jobView = rootId && !saleId;
+  const none = { rows: [] };
+  // everything below is read at the same time (one round trip each is slow when the database is far away)
+  const [tdr, removedLines, adjust, partsPending, quotesPending, awaitingApproval] = await Promise.all([
+    (async () => {
+      const t = (await db.query(`SELECT tax_buyer_tin AS "buyerTin", tax_buyer_name AS "buyerName", tax_buyer_address AS "buyerAddress", tax_buyer_tel AS "buyerTel", tax_odo AS odo, tax_place AS place,
+          COALESCE(sale_customer_id, (SELECT customer_id FROM job WHERE id = invoice.job_id)) AS cid FROM invoice WHERE id = $1`, [inv.id]).catch(() => none)).rows[0] || {};
+      const [prof, addr] = t.cid ? await Promise.all([
+        db.query("SELECT tin, address FROM customer_tax_profile WHERE customer_id = $1", [t.cid]).catch(() => none),
+        db.query("SELECT NULLIF(btrim(address), '') AS a FROM customer WHERE id = $1", [t.cid]).catch(() => none)]) : [none, none];
+      return { ...t, prof: prof.rows[0] || {}, custAddr: addr.rows[0]?.a };
+    })(),
+    db.query("SELECT COUNT(*)::int AS n FROM invoice_line_removed WHERE invoice_id = $1", [inv.id]).then((x) => x.rows[0].n).catch(() => 0),   // estimate items taken off this invoice
+    jobView ? adjustOf(db, rootId, lines.rows).catch((e) => { console.error("adjust info:", e.code, e.message); return null; }) : null,
+    jobView ? db.query("SELECT items FROM extra_parts_pending WHERE job_id = $1", [rootId]).then((x) => collapsePending(x.rows[0]?.items)).catch(() => collapsePending(undefined)) : [],
+    jobView ? db.query("SELECT id, description, photo_url AS \"photoUrl\", qty, status FROM job_spare_quote WHERE job_id = $1 AND from_invoice AND status <> 'QUOTED' ORDER BY id", [rootId]).then((x) => x.rows).catch(() => []) : [],
+    jobView ? (async () => {
+      const [pc, rows] = await Promise.all([
+        jobPcts(db, rootId).catch(() => ({ spare: 0, repair: 0 })),
+        db.query("SELECT a.id, a.name, a.brand, a.kind, a.qty::float AS qty, a.unit_price::float AS price, a.created_at AS \"createdAt\", trim(concat(u.first_name, ' ', u.last_name)) AS \"byName\" FROM extra_item_approval a LEFT JOIN admin_user u ON u.id = a.created_by WHERE a.job_id = $1 ORDER BY a.id", [rootId]).catch(() => none)]);
+      const sp = pc.spare || 0, rp = pc.repair || 0;
+      return rows.rows.map((x) => ({ ...x, amount: r2(x.qty * (Math.round((Number(x.price) || 0) * (100 + (x.kind === "PART" ? sp : rp))) / 100)) }));   // the same amount the invoice line will have (spare parts: the job's spare part %; a repair / other item: as typed)
+    })() : [],
+  ]);
+  const prof = tdr.prof || {}, custAddr = tdr.custAddr;
   const taxDetails = { buyerTin: tdr.buyerTin ?? prof.tin ?? "", buyerName: tdr.buyerName ?? "", buyerAddress: tdr.buyerAddress ?? custAddr ?? prof.address ?? "", buyerTel: tdr.buyerTel ?? "", odo: tdr.odo ?? "", place: tdr.place ?? "" };
-  const adjust = rootId && !saleId ? await adjustOf(db, rootId, lines.rows).catch((e) => { console.error("adjust info:", e.code, e.message); return null; }) : null;
-  const partsPending = rootId && !saleId ? collapsePending((await db.query("SELECT items FROM extra_parts_pending WHERE job_id = $1", [rootId]).catch(() => ({ rows: [] }))).rows[0]?.items) : [];
-  const quotesPending = rootId && !saleId ? (await db.query("SELECT id, description, photo_url AS \"photoUrl\", qty, status FROM job_spare_quote WHERE job_id = $1 AND from_invoice AND status <> 'QUOTED' ORDER BY id", [rootId]).catch(() => ({ rows: [] }))).rows : [];
-  return { adjust, partsPending, quotesPending, invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent, linkedJobs };
+  return { adjust, partsPending, quotesPending, awaitingApproval, invoice: { ...inv, lineDiscount: r2(lines.rows.reduce((x, l) => x + l.discAmount, 0)), balance: r2(inv.total - inv.paidAmount), removedLines, creditAmount: r2(pays.rows.filter((p) => !p.voidedAt && p.method === "CREDIT").reduce((x, p) => x + p.amount, 0)), taxDetails, vatRegNo: cfg.vatRegNo || null, supplier: { tin: cfg.supplierTin, name: cfg.supplierName, address: cfg.supplierAddress, reg: cfg.supplierReg, tel: cfg.supplierTel }, company, doc }, lines: lines.rows, payments: pays.rows, returns, methods: cfg.methods, maxDiscountPercent: cfg.maxDiscountPercent, linkedJobs };
 }
  
 // GET /jobs/:id  -> the invoice of the job (created / refreshed when needed). 404 + { exists: false } before the Customer Approval is completed
@@ -835,21 +866,32 @@ async function withInvoice(req, res, fn) {
   const ref = parseRef(req.params.id);
   if (!ref) return res.status(400).json({ message: "Invalid job" });
   const root = ref.job ? await rootJobId(pool, ref.job).catch(() => null) : null;
+  const permsP = permsOf(req);   // runs on its own connection while the invoice is locked and changed
+  permsP.catch(() => {});
   const client = await pool.connect();
+  const T0 = Date.now(), marks = [];
+  client.mark = (k) => marks.push(`${k}=${Date.now() - T0}ms`);   // timing: printed only when the request is slow
   try {
     await client.query("BEGIN");
     const row = ref.sale
       ? (await client.query("SELECT id, status, invoice_no AS \"no\", true AS sale, total::float AS total, paid_amount::float AS paid, returned_amount::float AS returned, created_at AS \"createdAt\", sale_customer_id AS cid, sale_customer_name AS cname, sale_phone AS cphone, sale_reg_no AS creg FROM invoice WHERE id = $1 AND job_id IS NULL FOR UPDATE", [ref.sale])).rows[0]
       : root ? (await client.query("SELECT id, status, invoice_no AS \"no\", false AS sale, total::float AS total, paid_amount::float AS paid, returned_amount::float AS returned FROM invoice WHERE job_id = $1 FOR UPDATE", [root])).rows[0] : null;
     if (!row) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Invoice not found" }); }
+    client.mark("lock");
     const out = await fn(client, row, root);
+    client.mark("work");
     if (out && out.error) { await client.query("ROLLBACK"); return res.status(out.status || 400).json({ message: out.error }); }
     await recalc(client, row.id);
+    client.mark("recalc");
     // a change (discount, tax, line edit) must never push the total below what the customer already paid
     const after = (await client.query("SELECT total::float AS total, paid_amount::float AS paid FROM invoice WHERE id = $1", [row.id])).rows[0];
     if (after && row.paid <= row.total + 0.001 && after.paid > after.total + 0.001) { await client.query("ROLLBACK"); return res.status(400).json({ message: `This change would make the invoice total (Rs. ${after.total.toFixed(2)}) less than the amount already paid (Rs. ${after.paid.toFixed(2)}). Void the payment first.` }); }
     await client.query("COMMIT");
-    const [vw, permissions] = await Promise.all([view(pool, root, ref.sale || null), permsOf(req)]);
+    client.mark("commit");
+    if (out && typeof out.after === "function") Promise.resolve().then(() => out.after()).catch((e) => console.error("after commit:", e.message));   // notifications: only when the change was really saved
+    const [vw, permissions] = await Promise.all([view(pool, root, ref.sale || null), permsP]);
+    client.mark("view");
+    if (Date.now() - T0 > 1500) console.log(`invoice update SLOW ${req.method} ${req.originalUrl} total=${Date.now() - T0}ms | ${marks.join(" ")}`);
     return res.json({ ok: true, ...(out && out.extra ? out.extra : {}), ...vw, permissions });
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
@@ -982,6 +1024,20 @@ async function notifyInventory(job, lines) {
   for (const u of users.rows) { try { await send(u.id, { title, body, url, tag: `extra-parts-${job.id}` }); n += 1; } catch (e) { console.error("inventory push:", e.message); } }
   return n;
 }
+// push to the users tied to the bay of the job (User Management > Bay): the customer approved extra work, it is on the Bay board now
+async function notifyBayTeam(job, items) {
+  const send = pushService();
+  if (!send) { console.error("bay push: the push file (exports sendPushToUser) was not found in this folder"); return 0; }
+  let bay = null;
+  for (const t of ["job_bay_allocation", "job_team_allocation"]) {
+    try { const r = await pool.query(`SELECT bay_id FROM ${t} WHERE job_id = $1`, [job.id]); if (r.rows[0]?.bay_id) { bay = r.rows[0].bay_id; break; } } catch (_) { /* table not there */ }
+  }
+  if (!bay) return 0;
+  const users = await pool.query("SELECT id FROM admin_user WHERE bay_id = $1", [bay]).catch(() => ({ rows: [] }));
+  let n = 0;
+  for (const u of users.rows) { try { await send(u.id, { title: `Extra work approved · ${job.regNo || "-"} · ${job.jobNo}`, body: `${items.join("; ")} (customer approved, see the Bay board)`.slice(0, 600), url: process.env.BAY_EXTRA_PUSH_URL || "/bay-station", tag: `extra-work-${job.id}` }); n += 1; } catch (e) { console.error("bay push:", e.message); } }
+  return n;
+}
 // POST /jobs/:id/notify-inventory   sends the pending spare part changes of this job to Inventory (nothing pending = nothing sent)
 router.post("/jobs/:id/notify-inventory", authenticateToken, async (req, res) => {
   try {
@@ -1049,23 +1105,46 @@ async function repairItemFor(db, root, inv, line) {
   return items[n] || null;
 }
 // where is the % of this invoice line kept?  { table: "spare"|"repair"|"scope", id, list, item, own, def }
-async function adjustTarget(db, root, inv, line, pcts, scopeCache = new Map()) {
+async function adjustTarget(db, root, inv, line, pcts, scopeCache = new Map(), pre = null) {   // pre: everything read in a few queries (view), instead of 1-3 queries per line
   const key = String(line.spareKey ?? line.spare_key ?? ""), m1 = /^P(\d+)$/.exec(key), m2 = /^E(\d+):(.+)$/.exec(key), m3 = /^E([LQ])(\d+):(.+)$/.exec(key);
   const scope = async (id) => { if (!scopeCache.has(id)) scopeCache.set(id, (await db.query("SELECT data FROM job_extra_scope WHERE id = $1", [id])).rows[0]?.data || {}); return scopeCache.get(id); };
   const sparePctOf = (d) => d.sparePercent ?? (d.markupPercent != null ? d.markupPercent : pcts.spare);
+  if (m1 && pre) { const o = pre.spare.get(Number(m1[1])); return o !== undefined ? { table: "spare", id: Number(m1[1]), own: o, def: pcts.spare } : null; }
   if (m1) { const r = (await db.query("SELECT markup_percent::float AS own FROM job_spare_part WHERE id = $1 AND job_id = $2", [Number(m1[1]), root])).rows[0]; return r ? { table: "spare", id: Number(m1[1]), own: r.own, def: pcts.spare } : null; }
   if (m2) { const d = await scope(Number(m2[1])); const x = (d.parts || []).find((y) => String(y.id) === m2[2]); return x ? { table: "scope", id: Number(m2[1]), list: "parts", item: m2[2], own: x.markupPercent ?? null, def: sparePctOf(d) } : null; }
   if (m3) { const d = await scope(Number(m3[2])); const list = m3[1] === "L" ? "labour" : "quotes"; const x = (d[list] || []).find((y) => String(y.id) === m3[3]); return x ? { table: "scope", id: Number(m3[2]), list, item: m3[3], own: x.markupPercent ?? null, def: list === "labour" ? (d.markupPercent ?? pcts.repair) : sparePctOf(d) } : null; }
+  if (pre && line.source === "APPROVAL" && line.kind === "LABOUR") {
+    const n = pre.lines.filter((x) => x.source === "APPROVAL" && x.kind === "LABOUR" && x.description === line.description).map((x) => x.id).indexOf(line.id);
+    const it = n < 0 ? null : (pre.repairs.get(line.description) || [])[n];
+    return it ? { table: "repair", id: it.id, own: it.own, def: pcts.repair } : null;
+  }
+  if (pre && line.source === "MANUAL" && (line.kind === "LABOUR" || line.kind === "OTHER") && line.id) { const o = pre.mline.get(line.id); return o !== undefined ? { table: "mline", id: line.id, own: o, def: pcts.repair } : null; }
   if (line.source === "APPROVAL" && line.kind === "LABOUR") { const it = await repairItemFor(db, root, inv, line); return it ? { table: "repair", id: it.id, own: it.own, def: pcts.repair } : null; }
+  if (line.source === "MANUAL" && (line.kind === "LABOUR" || line.kind === "OTHER") && line.id) {      // a repair / other item typed in the Extra Job Scope window
+    const x = (await db.query("SELECT own_markup::float AS own FROM invoice_line WHERE id = $1 AND source = 'MANUAL' AND extra_work AND part_id IS NULL", [line.id])).rows[0];
+    return x ? { table: "mline", id: line.id, own: x.own, def: pcts.repair } : null;
+  }
   return null;
 }
 async function adjustOf(db, root, lines) {
-  const pcts = await jobPcts(db, root);
-  const inv = (await db.query("SELECT id FROM invoice WHERE job_id = $1", [root])).rows[0]?.id;
-  const out = {}, cache = new Map();
+  const keysOf = (re) => lines.map((l) => re.exec(String(l.spareKey ?? l.spare_key ?? ""))).filter(Boolean);
+  const pids = keysOf(/^P(\d+)$/).map((m) => Number(m[1])), sids = [...new Set([...keysOf(/^E(\d+):/), ...keysOf(/^E[LQ](\d+):/)].map((m) => Number(m[1])))];
+  const [pcts, invId, sp, sc, ri, ml] = await Promise.all([                       // a few queries at the same time, not 1-3 queries for every line one after the other
+    jobPcts(db, root),
+    db.query("SELECT id FROM invoice WHERE job_id = $1", [root]),
+    pids.length ? db.query("SELECT id, markup_percent::float AS own FROM job_spare_part WHERE job_id = $1 AND id = ANY($2::int[])", [root, pids]) : { rows: [] },
+    sids.length ? db.query("SELECT id, data FROM job_extra_scope WHERE id = ANY($1::int[])", [sids]) : { rows: [] },
+    db.query("SELECT id, description, markup_percent::float AS own FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id", [root]),
+    db.query("SELECT id, own_markup::float AS own FROM invoice_line WHERE invoice_id = (SELECT id FROM invoice WHERE job_id = $1) AND source = 'MANUAL' AND extra_work AND part_id IS NULL", [root]),
+  ]);
+  const inv = invId.rows[0]?.id, out = {}, cache = new Map();
+  for (const x of sc.rows) cache.set(x.id, x.data || {});
+  for (const id of sids) if (!cache.has(id)) cache.set(id, {});
+  const pre = { lines, spare: new Map(sp.rows.map((x) => [x.id, x.own])), repairs: new Map(), mline: new Map(ml.rows.map((x) => [x.id, x.own])) };
+  for (const x of ri.rows) { if (!pre.repairs.has(x.description)) pre.repairs.set(x.description, []); pre.repairs.get(x.description).push(x); }
   for (const l of lines) {
-    if (l.source === "MANUAL" || l.kind === "WASH" || l.kind === "WARRANTY") continue;
-    const t = await adjustTarget(db, root, inv, l, pcts, cache).catch(() => null);
+    if ((l.source === "MANUAL" && l.kind !== "LABOUR" && l.kind !== "OTHER") || l.kind === "WASH" || l.kind === "WARRANTY") continue;
+    const t = await adjustTarget(db, root, inv, l, pcts, cache, pre).catch(() => null);
     if (t) out[l.id] = { own: t.own, pct: t.own ?? t.def };
   }
   return { repairPct: pcts.repair, sparePct: pcts.spare, lines: out };
@@ -1173,7 +1252,11 @@ router.put("/jobs/:id/lines/:lid/adjust", authenticateToken, (req, res) => withI
   if (!t) return { error: "The price adjustment of this item cannot be changed here" };
   if (t.table === "spare") await db.query("UPDATE job_spare_part SET markup_percent = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [t.id, pct]);
   else if (t.table === "repair") await db.query("UPDATE job_repair_item SET markup_percent = $2 WHERE id = $1", [t.id, pct]);
-  else {
+  else if (t.table === "mline") {
+    const base = (await db.query("SELECT COALESCE(base_unit, unit_price)::float AS b FROM invoice_line WHERE id = $1", [t.id])).rows[0].b;
+    const u = Math.round(base * (100 + (pct === null ? t.def : pct))) / 100;
+    await db.query("UPDATE invoice_line SET base_unit = $2, own_markup = $3, unit_price = $4, amount = ROUND(qty * $4::numeric, 2) WHERE id = $1", [t.id, base, pct, u]);
+  } else {
     const row = (await db.query("SELECT data FROM job_extra_scope WHERE id = $1 FOR UPDATE", [t.id])).rows[0];
     const d = row.data || {};
     d[t.list] = (d[t.list] || []).map((x) => (String(x.id) === String(t.item) ? (pct === null ? (({ markupPercent, ...rest }) => rest)(x) : { ...x, markupPercent: pct }) : x));
@@ -1194,6 +1277,9 @@ router.put("/jobs/:id/adjust", authenticateToken, (req, res) => withInvoice(req,
   await db.query("UPDATE job SET price_markup_percent = $2, spare_markup_percent = $3 WHERE id = $1", [root, rp, sp]);
   const scopes = (await db.query("SELECT id, data FROM job_extra_scope WHERE job_id = $1 FOR UPDATE", [root])).rows;
   for (const sc of scopes) { const d = sc.data || {}; d.markupPercent = rp; d.sparePercent = sp; await db.query("UPDATE job_extra_scope SET data = $2::jsonb WHERE id = $1", [sc.id, JSON.stringify(d)]); }
+  await db.query(`UPDATE invoice_line SET base_unit = COALESCE(base_unit, unit_price), unit_price = ROUND(COALESCE(base_unit, unit_price) * (100 + $2::numeric) / 100, 2),
+                         amount = ROUND(qty * ROUND(COALESCE(base_unit, unit_price) * (100 + $2::numeric) / 100, 2), 2)
+                   WHERE invoice_id = $1 AND source = 'MANUAL' AND extra_work AND part_id IS NULL AND kind IN ('LABOUR', 'OTHER') AND own_markup IS NULL`, [inv.id, rp]);   // Extra Job Scope repairs follow the job's repair %
   await refreshJobLines(db, inv, root);
   await audit(db, inv.id, req, "ITEM_ADJUST", `Price adjustment of the job: repairs ${rp}%, spare parts ${sp}%`, { repairPct: rp, sparePct: sp });
   return null;
@@ -1242,6 +1328,58 @@ router.put("/jobs/:id/lines/:lid/qty", authenticateToken, (req, res) => withInvo
   return null;
 }));
 
+// Departments whose Extra Job Scope items need the customer's approval BEFORE Inventory is asked (the window of the job being worked on decides)
+const APPROVAL_DEPT = /wash/i;
+async function needsCustomerApproval(db, req) {
+  const r = parseRef(req.params.id);
+  if (!r || !r.job) return false;
+  try { return APPROVAL_DEPT.test((await db.query("SELECT d.name FROM job j JOIN department d ON d.id = j.department_id WHERE j.id = $1", [r.job])).rows[0]?.name || ""); }
+  catch (_) { return false; }
+}
+// POST /jobs/:id/pending-items/:pid/approve   the customer approved: the item is ordered from Inventory and goes on the invoice
+router.post("/jobs/:id/pending-items/:pid/approve", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only a job invoice has Extra Job Scope items" };
+  { const e = openError(inv); if (e) return { error: e }; }
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "change invoice items"); if (d) return d; }
+  const pid = toInt(req.params.pid);
+  if (!Number.isInteger(pid)) return { error: "Invalid item" };
+  const row = (await db.query("DELETE FROM extra_item_approval WHERE id = $1 AND job_id = $2 RETURNING part_id, kind, name, description, qty::float AS qty, unit_price::float AS price, from_job", [pid, root])).rows[0];
+  if (!row) return { error: "This item was already approved or removed. Refresh the window." };
+  if (row.part_id) {
+    const e = await orderPartToJob(db, inv, root, req, row.part_id, row.qty, row.price);
+    if (e) return e;        // the DELETE is rolled back with the transaction
+  } else {
+    const n = (await db.query("SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM invoice_line WHERE invoice_id = $1 AND source = 'MANUAL'", [inv.id])).rows[0].n;
+    const mk = (await jobPcts(db, root)).repair, uAdj = Math.round(row.price * (100 + mk)) / 100;   // the job's repair price margin
+    await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, added_from_job, extra_work, base_unit) VALUES ($1, 'MANUAL', $2, $3, $4, $5, $6, $7, $8, true, $9)",
+      [inv.id, row.kind === "LABOUR" ? "LABOUR" : "OTHER", row.description || row.name, row.qty, uAdj, r2(row.qty * uAdj), 2000 + Number(n), row.from_job || null, row.price]);
+    await audit(db, inv.id, req, "ITEM_ADD", `Item approved by the customer: ${row.description || row.name} x ${row.qty} @ Rs. ${fmtMoney(row.price)}${mk ? ` (+${mk}% = Rs. ${fmtMoney(uAdj)})` : ""}`, { description: row.description || row.name, qty: row.qty, unit: row.price, markupPercent: mk || undefined });
+  }
+  await refreshJobLines(db, inv, root);
+  const workJob = parseRef(req.params.id)?.job || root, label = `${row.name} x ${row.qty}`;
+  return { after: async () => {      // after the commit: the bay team and (spare parts) Inventory are told now
+    const job = (await pool.query("SELECT id, job_no AS \"jobNo\", reg_no AS \"regNo\" FROM job WHERE id = $1", [workJob])).rows[0];
+    if (job) await notifyBayTeam(job, [label]);
+    if (row.part_id) {
+      const got = (await pool.query("DELETE FROM extra_parts_pending WHERE job_id = $1 RETURNING items", [root])).rows[0];
+      const lines = collapsePending(got?.items);
+      const rj = root === workJob ? job : (await pool.query("SELECT id, job_no AS \"jobNo\", reg_no AS \"regNo\" FROM job WHERE id = $1", [root])).rows[0];
+      if (lines.length && rj) await notifyInventory(rj, lines);
+    }
+  } };
+}));
+// DELETE /jobs/:id/pending-items/:pid   the customer did not approve: the item is dropped
+router.delete("/jobs/:id/pending-items/:pid", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
+  if (inv.sale || !root) return { error: "Only a job invoice has Extra Job Scope items" };
+  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "change invoice items"); if (d) return d; }
+  const pid = toInt(req.params.pid);
+  if (!Number.isInteger(pid)) return { error: "Invalid item" };
+  const row = (await db.query("DELETE FROM extra_item_approval WHERE id = $1 AND job_id = $2 RETURNING name, qty::float AS qty", [pid, root])).rows[0];
+  if (!row) return { error: "This item was already approved or removed. Refresh the window." };
+  await audit(db, inv.id, req, "ITEM_REMOVE", `Item not approved by the customer: ${row.name} x ${row.qty}`, { awaitingApproval: true });
+  return null;
+}));
+
 // POST /jobs/:id/lines  { description, qty, unitPrice, partId?, kind? }   (a manual line; an inventory item of a JOB invoice is an order for Inventory)
 router.post("/jobs/:id/lines", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.status === "CANCELLED") return { error: "The invoice is cancelled" };
@@ -1258,21 +1396,45 @@ router.post("/jobs/:id/lines", authenticateToken, (req, res) => withInvoice(req,
     description = description || [p.name, p.brand].filter(Boolean).join(" - ").slice(0, 300);
     if (unitIn === undefined || unitIn === null || unitIn === "") unitIn = p.price;
   }
+  if (Number.isInteger(partId) && !inv.sale && root && req.body?.extraWork === true && await needsCustomerApproval(db, req)) {
+    // Wash: the item waits for the customer's approval; nothing is ordered from Inventory and nothing is charged until it is approved
+    const e = openError(inv); if (e) return { error: e };
+    const p = (await db.query("SELECT id, name, brand, price::float AS price FROM spare_part WHERE id = $1 AND is_active", [partId])).rows[0];
+    if (!p) return { error: "Item not found" };
+    const unit = unitIn === undefined || unitIn === null || unitIn === "" ? p.price : money(unitIn);
+    if (Number.isNaN(unit) || !(unit > 0)) return { error: "Enter the price" };
+    await db.query("INSERT INTO extra_item_approval (job_id, from_job, part_id, name, brand, qty, unit_price, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [root, addedFromJob(req, root), p.id, p.name, p.brand, qty, unit, currentUserId(req)]);
+    await audit(db, inv.id, req, "ITEM_ADD", `Item waiting for the customer's approval: ${p.name} x ${qty} @ Rs. ${fmtMoney(unit)}`, { partId: p.id, qty, unit, awaitingApproval: true });
+    return { extra: { pendingApproval: true } };
+  }
   if (Number.isInteger(partId) && !inv.sale && root) {          // job invoice: the item is ordered from Inventory (issued later), the line comes back from the job's spare parts
     const e = await orderPartToJob(db, inv, root, req, partId, qty, req.body?.unitPrice);
+    db.mark?.("order");
     if (e) return e;
     await refreshJobLines(db, inv, root);
+    db.mark?.("refreshLines");
     return null;
   }
   const unit = money(unitIn);
   if (!description) return { error: "Enter the description" };
   if (Number.isNaN(unit) || !(unit > 0)) return { error: "Enter the price" };
+  if (!Number.isInteger(partId) && !inv.sale && root && req.body?.extraWork === true && await needsCustomerApproval(db, req)) {
+    // Wash: a repair / other item of the Extra Job Scope waits for the customer's approval too
+    const e = openError(inv); if (e) return { error: e };
+    const kind = req.body?.kind === "LABOUR" ? "LABOUR" : "OTHER";
+    await db.query("INSERT INTO extra_item_approval (job_id, from_job, part_id, name, kind, description, qty, unit_price, created_by) VALUES ($1, $2, NULL, $3, $4, $3, $5, $6, $7)", [root, addedFromJob(req, root), description, kind, qty, unit, currentUserId(req)]);
+    await audit(db, inv.id, req, "ITEM_ADD", `Item waiting for the customer's approval: ${description} x ${qty} @ Rs. ${fmtMoney(unit)}`, { description, qty, unit, awaitingApproval: true });
+    return { extra: { pendingApproval: true } };
+  }
   let loc = null;
   if (Number.isInteger(partId)) loc = await stockOut(db, { partId, qty, invoiceNo: inv.no, userId: currentUserId(req), note: inv.sale ? "Counter sale" : "Job invoice item", jobId: inv.sale ? null : root });
   const n = (await db.query("SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM invoice_line WHERE invoice_id = $1 AND source = 'MANUAL'", [inv.id])).rows[0].n;
-  await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, part_id, stock_loc, added_from_job) VALUES ($1, 'MANUAL', $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    [inv.id, Number.isInteger(partId) ? "PART" : (req.body?.kind === "LABOUR" ? "LABOUR" : "OTHER"), description, qty, unit, r2(qty * unit), 2000 + Number(n), Number.isInteger(partId) ? partId : null, loc, inv.sale ? null : addedFromJob(req, root)]);
-  await audit(db, inv.id, req, "ITEM_ADD", `Item added: ${description} x ${qty} @ Rs. ${fmtMoney(unit)}`, { description, qty, unit, partId: Number.isInteger(partId) ? partId : null });
+  // a repair / other item typed in the Extra Job Scope window gets the job's repair price margin (Price adjustment), like the approved repairs
+  const mk = !Number.isInteger(partId) && req.body?.extraWork === true && !inv.sale && root ? (await jobPcts(db, root)).repair : 0;
+  const uAdj = mk ? Math.round(unit * (100 + mk)) / 100 : unit;
+  await db.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order, part_id, stock_loc, added_from_job, extra_work, base_unit) VALUES ($1, 'MANUAL', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    [inv.id, Number.isInteger(partId) ? "PART" : (req.body?.kind === "LABOUR" ? "LABOUR" : "OTHER"), description, qty, uAdj, r2(qty * uAdj), 2000 + Number(n), Number.isInteger(partId) ? partId : null, loc, inv.sale ? null : addedFromJob(req, root), req.body?.extraWork === true && !inv.sale, !Number.isInteger(partId) && req.body?.extraWork === true && !inv.sale ? unit : null]);
+  await audit(db, inv.id, req, "ITEM_ADD", `Item added: ${description} x ${qty} @ Rs. ${fmtMoney(unit)}${mk ? ` (+${mk}% = Rs. ${fmtMoney(uAdj)})` : ""}`, { description, qty, unit, partId: Number.isInteger(partId) ? partId : null, markupPercent: mk || undefined });
   return null;
 }));
  

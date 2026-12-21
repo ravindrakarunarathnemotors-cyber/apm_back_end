@@ -150,6 +150,12 @@ const TEAMCHECK_PENDING = `(COALESCE((to_jsonb(d)->>'has_team_check')::boolean, 
                    AND NULLIF(to_jsonb(d)->>'team_check_stage_no', '') IS NOT NULL
                    AND j.current_stage_no = (to_jsonb(d)->>'team_check_stage_no')::int)`;
 
+// Mechanical: "Team Self-Inspection" (team inspection stage, after Job Activation) is completed on the bay laptop when Work finished is pressed.
+// Pending while the job is AT that stage (department.has_team_inspection / team_inspection_stage_no).
+const TEAMINSP_PENDING = `(COALESCE((to_jsonb(d)->>'has_team_inspection')::boolean, false)
+                   AND NULLIF(to_jsonb(d)->>'team_inspection_stage_no', '') IS NOT NULL
+                   AND j.current_stage_no = (to_jsonb(d)->>'team_inspection_stage_no')::int)`;
+
 // Job Activation (consultant, right after Customer Approval): the job can start in the bay only after the activation is done.
 const ACTIVATED = `(NOT COALESCE((to_jsonb(d)->>'has_job_activation')::boolean, false)
                    OR EXISTS (SELECT 1 FROM job_activation ja WHERE ja.job_id = j.id AND ja.activated_at IS NOT NULL))`;
@@ -169,7 +175,7 @@ const JOBS_SQL = (alloc) => `
          trim(concat(u.first_name, ' ', u.last_name)) AS "consultantName", u.mobile AS "consultantMobile",
          v.vehicle_type AS "vehicleType", v.year_of_manufacture AS year, v.colour, v.mileage_km AS mileage,
          w.started_at AS "startedAt", w.on_hold_at AS "holdAt", w.hold_reason AS "holdReason", COALESCE(w.held_seconds, 0) AS "heldSeconds",
-         ${READY} AS approved, ${WAITING_FOR} AS "waitingFor", (${READY} AND ${INSPECTION_PENDING}) AS "needsInspection", (${READY} AND ${JOBCHECK_PENDING}) AS "needsJobCheck", (w.started_at IS NOT NULL AND ${TEAMCHECK_PENDING}) AS "needsTeamCheck"
+         ${READY} AS approved, ${WAITING_FOR} AS "waitingFor", (${READY} AND ${INSPECTION_PENDING}) AS "needsInspection", (${READY} AND ${JOBCHECK_PENDING}) AS "needsJobCheck", (w.started_at IS NOT NULL AND ${TEAMCHECK_PENDING}) AS "needsTeamCheck", (w.started_at IS NOT NULL AND ${TEAMINSP_PENDING}) AS "needsTeamInsp"
     FROM (${alloc}) x
     JOIN job j ON j.id = x.job_id
     JOIN customer c ON c.id = j.customer_id
@@ -308,11 +314,40 @@ router.get("/bay-station/:bayId", authenticateToken, async (req, res) => {
            FROM job_repair_item r WHERE r.job_id = $1 AND r.status = 'ACTIVE' ORDER BY r.id`, [current.jobId])
         .then((r) => r.rows).catch((e) => { console.error("bay station repairs:", e.message); return []; }));
       // issue status comes from the stock module (add_job_parts_stock.sql): reserved / issued / returned quantities of each line
-      const hide = (await hideProvided()) ? providedSql("job_spare_part") : "";
-      const SP = (cols) => pool.query(`SELECT id, name, brand, quality, qty, stock_status AS stock, note${cols}, (SELECT u.used FROM job_bay_part_use u WHERE u.job_id = job_spare_part.job_id AND u.part_id = job_spare_part.id) AS used FROM job_spare_part WHERE job_id = $1 ${hide} ORDER BY id`, [current.jobId]).then((r) => r.rows);
+      // the parts the CUSTOMER brings are shown too (badge "Customer's part", nothing to issue); the ones marked "Not used" in Customer Approval stay hidden
+      const okHide = await hideProvided();
+      const cpx = (col) => `EXISTS (SELECT 1 FROM job_customer_approval cp_ WHERE cp_.job_id = job_spare_part.job_id AND cp_.parts_by = 'CLIENT' AND COALESCE(cp_.${col}, '[]'::jsonb) @> to_jsonb(job_spare_part.id))`;
+      const hide = okHide ? `AND NOT ${cpx("unused_parts")}` : "";
+      const SP = (cols) => pool.query(`SELECT id, name, brand, quality, qty, stock_status AS stock, note${cols}, ${okHide ? cpx("client_parts") : "false"} AS "byCustomer", (SELECT u.used FROM job_bay_part_use u WHERE u.job_id = job_spare_part.job_id AND u.part_id = job_spare_part.id) AS used FROM job_spare_part WHERE job_id = $1 ${hide} ORDER BY id`, [current.jobId]).then((r) => r.rows);
       current.spares = await SP(`, COALESCE(reserved_qty, 0)::float AS reserved, COALESCE(issued_qty, 0)::float AS issued, COALESCE(returned_qty, 0)::float AS returned`)
         .catch(() => SP(`, 0::float AS reserved, 0::float AS issued, 0::float AS returned`))   // the stock columns do not exist yet
         .catch((e) => { console.error("bay station spares:", e.message); return []; });
+      // third-party quotation items the CUSTOMER brings (Customer Approval > Spare Parts Provided by; stored as the negative id of the quotation): listed as "Customer's part"
+      const cq = await pool.query(
+        `SELECT q.id, q.description, q.qty::float AS qty FROM job_spare_quote q
+          WHERE q.job_id = $1
+            AND EXISTS (SELECT 1 FROM job_customer_approval cp_ WHERE cp_.job_id = q.job_id AND cp_.parts_by = 'CLIENT' AND COALESCE(cp_.client_parts, '[]'::jsonb) @> to_jsonb((-q.id)::int))
+            AND NOT EXISTS (SELECT 1 FROM job_customer_approval cp_ WHERE cp_.job_id = q.job_id AND cp_.parts_by = 'CLIENT' AND COALESCE(cp_.unused_parts, '[]'::jsonb) @> to_jsonb((-q.id)::int))
+          ORDER BY q.id`, [current.jobId]).then((r) => r.rows).catch(() => []);
+      current.spares = [...(current.spares || []), ...cq.map((q) => ({ id: -q.id, name: q.description || "Customer's item", brand: null, quality: null, qty: q.qty || 1, stock: null, note: null, byCustomer: true, reserved: 0, issued: 0, returned: 0, used: null }))];
+    }
+    if (current) {
+      // Extra Job Scope work the CUSTOMER APPROVED (repairs / other items + spare parts) for this job: shown in its own card on the bay screen
+      current.extraWork = await (async () => {
+        try {
+          const root = (await pool.query(
+            `WITH RECURSIVE up AS (SELECT id, source_job_id, 0 AS depth FROM job WHERE id = $1 UNION ALL SELECT j.id, j.source_job_id, up.depth + 1 FROM job j JOIN up ON j.id = up.source_job_id WHERE up.depth < 10)
+             SELECT id FROM up WHERE source_job_id IS NULL ORDER BY depth LIMIT 1`, [current.jobId]).catch(() => ({ rows: [] }))).rows[0]?.id || current.jobId;
+          const mine = (c) => `(${c} = $2 OR (${c} IS NULL AND $1::int = $2::int))`;   // added in the window of THIS job (a root job has no added_from_job)
+          const [parts, repairs] = await Promise.all([
+            pool.query(`SELECT id, name, brand, quality, qty::float AS qty, stock_status AS stock, COALESCE(reserved_qty, 0)::float AS reserved, COALESCE(issued_qty, 0)::float AS issued, COALESCE(returned_qty, 0)::float AS returned
+                          FROM job_spare_part WHERE job_id = $1 AND from_invoice AND qty > 0 AND ${mine("added_from_job")} ORDER BY id`, [root, current.jobId]).then((r) => r.rows),
+            pool.query(`SELECT l.id, l.description, l.kind, l.qty::float AS qty FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id
+                         WHERE i.job_id = $1 AND l.source = 'MANUAL' AND l.extra_work AND l.kind <> 'PART' AND ${mine("l.added_from_job")} ORDER BY l.id`, [root, current.jobId]).then((r) => r.rows),
+          ]);
+          return { parts, repairs };
+        } catch (e) { console.error("bay station extra work:", e.message); return { parts: [], repairs: [] }; }
+      })();
     }
     if (current) current.reminderAt = (await pool.query("SELECT max(sent_at) AS t FROM job_part_reminder WHERE job_id = $1", [current.jobId]).then((r) => r.rows[0]?.t || null).catch(() => null));
     const t = (await pool.query(
@@ -377,13 +412,15 @@ const notifyCustomerFinished = async (jobId) => {
     if (out?.sent) console.log("work finished sms sent to", out.to); else console.error("work finished sms not sent:", out?.error || "unknown error");
   } catch (e) { console.error("work finished sms:", e.message); }
 };
-// PUSH notification to the consultant of the job: the bay finished the work, so Team Self-Inspection is open now (click opens BAY_FINISH_PUSH_URL, default /job-dashboard)
+// PUSH notification to the consultant of the job: the bay finished the work and the team completed the Team Self-Inspection on the Bay board (click opens BAY_FINISH_PUSH_URL, default the department page, e.g. /wash)
 const notifyConsultantFinished = async (jobId) => {
   try {
     const r = await pool.query(
       `SELECT j.job_no AS "jobNo", j.reg_no AS "regNo", j.consultant_id AS "consultantId",
               (SELECT b.name FROM department_bay b JOIN job_bay_work w ON w.bay_id = b.id WHERE w.job_id = j.id) AS bay,
-              (COALESCE((to_jsonb(d)->>'has_team_check')::boolean, false) AND NULLIF(to_jsonb(d)->>'team_check_stage_no', '') IS NOT NULL AND j.current_stage_no > (to_jsonb(d)->>'team_check_stage_no')::int) AS "teamDone"
+              d.name AS dept, (SELECT m.name FROM job_stage_master m WHERE m.stage_no = j.current_stage_no) AS "nextStage",
+              ((COALESCE((to_jsonb(d)->>'has_team_check')::boolean, false) AND NULLIF(to_jsonb(d)->>'team_check_stage_no', '') IS NOT NULL AND j.current_stage_no > (to_jsonb(d)->>'team_check_stage_no')::int)
+               OR (COALESCE((to_jsonb(d)->>'has_team_inspection')::boolean, false) AND NULLIF(to_jsonb(d)->>'team_inspection_stage_no', '') IS NOT NULL AND j.current_stage_no > (to_jsonb(d)->>'team_inspection_stage_no')::int)) AS "teamDone"
          FROM job j LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
     const x = r.rows[0];
     if (!x?.consultantId) return;
@@ -391,8 +428,8 @@ const notifyConsultantFinished = async (jobId) => {
     if (!send) { console.error("bay station finish push: the push file (exports sendPushToUser) was not found in this folder"); return; }
     await send(x.consultantId, {
       title: "Work finished in the bay",
-      body: `${x.regNo} (${x.jobNo}) is finished${x.bay ? ` in ${x.bay}` : ""}. ${x.teamDone ? "The team completed the Team Self-Inspection. Please check the job." : "Team Self-Inspection is ready."}`,
-      url: process.env.BAY_FINISH_PUSH_URL || "/job-dashboard",
+      body: `${x.regNo} (${x.jobNo}) is finished${x.bay ? ` in ${x.bay}` : ""}. ${x.teamDone ? `The team completed the Team Self-Inspection.${x.nextStage ? ` Next step: ${x.nextStage}.` : ""} Please continue the job.` : "Please check the job."}`,
+      url: process.env.BAY_FINISH_PUSH_URL || (x.dept ? `/${String(x.dept).trim().toLowerCase().replace(/\s+/g, "-")}` : "/job-dashboard"),
       tag: `bay-finished-${jobId}`,
     });
   } catch (e) { console.error("work finished push:", e.message); }
@@ -414,7 +451,7 @@ router.post("/bay-station/jobs/:jobId/finish", authenticateToken, jobLock, async
       [jobId, currentUserId(req)]);
     if (r.rowCount === 0) return res.status(409).json({ message: "This job is not working in a bay (put it on hold? Resume it first)" });
     notifyCustomerFinished(jobId);   // SMS to the customer (once; a failure never undoes the finish)
-    notifyConsultantFinished(jobId); // PUSH to the consultant: Team Self-Inspection can be done now
+    notifyConsultantFinished(jobId); // PUSH to the consultant: the bay finished (Team Self-Inspection done on the Bay board), the job can move on
     return res.json({ message: "Work finished" });
   } catch (e) { console.error("bay station finish:", e); return res.status(500).json({ message: "Server error" }); }
 });

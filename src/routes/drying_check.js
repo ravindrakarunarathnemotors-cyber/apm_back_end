@@ -597,10 +597,7 @@ router.put("/jobs/:id/drying-check", authenticateToken, async (req, res) => {
     if (customerApproved) {   // the approval is recorded on the request lines; Inventory can reserve / issue them only after this
       await client.query("UPDATE job_spare_part SET drying_approved_at = COALESCE(drying_approved_at, CURRENT_TIMESTAMP), drying_approved_by = COALESCE(drying_approved_by, $2) WHERE job_id = $1 AND drying_req = true", [jobId, userId]);
     }
-    if (complete) {   // the stage cannot be completed while requested items are not issued by Inventory and received here
-      const waiting = await client.query("SELECT COUNT(*)::int AS n FROM job_spare_part WHERE job_id = $1 AND drying_req = true AND drying_received_at IS NULL", [jobId]);
-      if (waiting.rows[0].n > 0) return bad(409, "Items were requested from Logistic & Stock. Wait until they are issued, then press Receive.");
-    }
+    // (the stage is no longer blocked by "requested items": the items are added in Extra Job Scope now, and the old request lines are just lines of the job)
 
     let stageNo = job.stageNo;
     if (complete && job.stageNo === job.dryingStageNo) {

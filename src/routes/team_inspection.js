@@ -92,10 +92,10 @@ async function loadJob(db, jobId) {
      FROM job j JOIN customer c ON c.id = j.customer_id LEFT JOIN department d ON d.id = j.department_id WHERE j.id = $1`, [jobId]);
   const job = r.rows[0] || null;
   if (job) {
-    // a job allocated to a bay is self-inspected only after the bay says "Work finished" (Bay Station)
+    // a job allocated to a bay is self-inspected on the Bay board when the bay presses "Work finished" (BEFORE the bay is freed): open once the work has STARTED in the bay
     job.bayPending = await db.query(
       `SELECT (EXISTS (SELECT 1 FROM job_team_allocation WHERE job_id = $1 AND bay_id IS NOT NULL)
-               AND NOT EXISTS (SELECT 1 FROM job_bay_work WHERE job_id = $1 AND finished_at IS NOT NULL)) AS p`, [jobId]).then((x) => x.rows[0].p === true).catch(() => false);
+               AND NOT EXISTS (SELECT 1 FROM job_bay_work WHERE job_id = $1 AND started_at IS NOT NULL)) AS p`, [jobId]).then((x) => x.rows[0].p === true).catch(() => false);
   }
   return job;
 }
