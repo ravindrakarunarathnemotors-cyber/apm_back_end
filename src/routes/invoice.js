@@ -118,6 +118,7 @@ const DDL = [
   `CREATE TABLE IF NOT EXISTS public.customer_tax_profile (customer_id integer PRIMARY KEY, tin varchar(40), address text, updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP)`,   // the TIN and address of a customer, used again on the next tax invoice
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS cancelled_job_id integer`,      // the inspection-fee invoice of a cancelled job
   // a cancelled job keeps its record: why, the inspection fee that was charged (if any), who and when
+  `CREATE TABLE IF NOT EXISTS public.job_consultant_change (id serial PRIMARY KEY, job_id integer NOT NULL, from_consultant integer, to_consultant integer NOT NULL, changed_by integer, changed_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP)`,   // who changed the consultant of a job, when
   `CREATE TABLE IF NOT EXISTS public.job_cancellation (
   id             serial PRIMARY KEY,
   job_id         integer NOT NULL UNIQUE,
@@ -317,7 +318,7 @@ const parseRef = (v) => { const m = /^s(\d+)$/.exec(String(v || "")); if (m) ret
 const saleErr = (status, message) => Object.assign(new Error(message), { status, expose: true });
 // ---- permissions: the permission rows of admin_uimenudata (perm_key) that a role has ticked (admin_role.privileges holds their ids).
 // A permission whose row does not exist yet (permissions_invoice.sql not run) allows everybody, so nothing stops working before the setup.
-const PERMS = { return: "invoice.return", discount: "invoice.discount", edit: "invoice.edit", voidPayment: "invoice.void_payment", reopen: "dayclose.reopen", discountOver: "invoice.discount_over_limit", removeEstimate: "invoice.remove_estimate_item" };
+const PERMS = { return: "invoice.return", discount: "invoice.discount", edit: "invoice.edit", voidPayment: "invoice.void_payment", reopen: "dayclose.reopen", discountOver: "invoice.discount_over_limit", removeEstimate: "invoice.remove_estimate_item", cancelJob: "job.cancel", changeConsultant: "job.change_consultant" };
 async function permsOf(req) {
   const out = {}; for (const k of Object.keys(PERMS)) out[k] = k !== "discountOver" && k !== "removeEstimate";   // discountOver and removeEstimate are OFF until they are given (the max discount % keeps working)
   try {
@@ -2140,12 +2141,47 @@ router.post("/jobs/:id/ensure", authenticateToken, async (req, res) => {
   } catch (e) { console.error("ensure invoice:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
+// PUT /jobs/:id/consultant  { consultantId }   -> the vehicle's consultant is changed (any time before the job is completed / cancelled); the NEW consultant gets a push notification
+router.put("/jobs/:id/consultant", authenticateToken, async (req, res) => {
+  const jobId = toInt(req.params.id), newId = toInt(req.body?.consultantId);
+  if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
+  if (!Number.isInteger(newId)) return res.status(400).json({ message: "Select the consultant" });
+  { const d = await denied(req, "changeConsultant", "change the consultant"); if (d) return res.status(d.status).json({ message: d.error }); }
+  const client = await pool.connect();
+  let info = null;
+  try {
+    await client.query("BEGIN");
+    const job = (await client.query("SELECT j.id, j.job_no AS \"jobNo\", j.reg_no AS \"regNo\", j.status, j.consultant_id AS \"oldId\" FROM job j WHERE j.id = $1 FOR UPDATE", [jobId])).rows[0];
+    if (!job) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Job not found" }); }
+    if (job.status !== "IN_PROGRESS") { await client.query("ROLLBACK"); return res.status(409).json({ message: job.status === "CANCELLED" ? "This job is cancelled" : "This job is completed. The consultant cannot be changed." }); }
+    if (Number(job.oldId) === newId) { await client.query("ROLLBACK"); return res.status(400).json({ message: "This consultant is already assigned to the job" }); }
+    const con = (await client.query("SELECT id, trim(concat(first_name, ' ', last_name)) AS name FROM admin_user WHERE id = $1 AND role_id = 2 AND lower(status) = 'active'", [newId])).rows[0];
+    if (!con) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Invalid consultant" }); }
+    await client.query("UPDATE job SET consultant_id = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1", [jobId, newId]);
+    await client.query("INSERT INTO job_consultant_change (job_id, from_consultant, to_consultant, changed_by) VALUES ($1, $2, $3, $4)", [jobId, job.oldId || null, newId, currentUserId(req)]);
+    await client.query("COMMIT");
+    info = { job, con };
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
+    console.error("change consultant:", e.code, e.message);
+    return res.status(500).json({ message: "Server error" });
+  } finally { client.release(); }
+  // push to the NEW consultant (after the change is saved; a failed push never undoes the change)
+  let pushed = false;
+  try {
+    if (!sendPushToUser) console.error("consultant push: the push file (exports sendPushToUser) was not found in this folder");
+    else { await sendPushToUser(newId, { title: "Job assigned to you", body: `${info.job.jobNo}${info.job.regNo ? ` · ${info.job.regNo}` : ""}: the consultant of this job was changed to you`, tag: `job-assigned-${jobId}` }); pushed = true; }
+  } catch (e) { console.error("consultant push:", e.message); }
+  return res.json({ ok: true, consultantName: info.con.name, pushed });
+});
+
 // POST /jobs/:id/cancel  { reason, inspectionFee? }
 // The job is cancelled and a record is kept (reason, fee, who, when). With an inspection fee the invoice holds ONLY that fee;
 // without a fee the invoice is cancelled (nothing to pay).
 router.post("/jobs/:id/cancel", authenticateToken, async (req, res) => {
   const jobId = toInt(req.params.id);
   if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
+  { const d = await denied(req, "cancelJob", "cancel a job"); if (d) return res.status(d.status).json({ message: d.error }); }   // the "job.cancel" permission (everybody until that permission row exists)
   const reason = clean(req.body?.reason)?.slice(0, 500);
   if (!reason || reason.length < 3) return res.status(400).json({ message: "Type the reason for cancelling the job" });
   const feeRaw = req.body?.inspectionFee;
