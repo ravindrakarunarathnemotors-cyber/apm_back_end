@@ -207,6 +207,8 @@ const DDL = [
   reopen_reason text
 )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS day_close_active_uq ON public.day_close (close_date) WHERE is_active`,
+  // cash taken out of the drawer at the end of the day (banked / given to the owner): not "short". Expected = opening + cash received - cash given back - cash moved out
+  `ALTER TABLE public.day_close ADD COLUMN IF NOT EXISTS cash_moved numeric(14,2) NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS moved_to text, ADD COLUMN IF NOT EXISTS moved_account_id integer, ADD COLUMN IF NOT EXISTS moved_split jsonb`,
   `CREATE TABLE IF NOT EXISTS public.sales_return (
   id                  serial PRIMARY KEY,
   return_no           varchar(20) NOT NULL UNIQUE,
@@ -2105,9 +2107,17 @@ router.post("/jobs/:id/notify-ready", authenticateToken, async (req, res) => {
     // a job of the chain has ended: if the invoice is already paid in full, the consultant is told now (in the background)
     pool.query("SELECT id FROM invoice WHERE job_id = $1", [root]).then((r) => { if (r.rows[0]) return notifyPaidToConsultant(r.rows[0].id); }).catch(() => {});
     const job = await jobInfo(pool, root);
-    if (!job || job.status === "CANCELLED" || !job.isCompleted) return res.json({ sent: false, reason: "not completed" });
+    // Wash, "No transfer": the transfer stage is done, so the invoice is ready even though the job itself is still open (the later stages do not push again: once per job)
+    let early = false;
+    if (req.body?.afterTransfer === true) {
+      const self = await jobInfo(pool, jobId).catch(() => null);
+      early = !!self && /wash/i.test(self.departmentName || "") && self.status !== "CANCELLED"
+        && (await pool.query("SELECT 1 FROM job_dept_transfer_header WHERE job_id = $1 AND completed_at IS NOT NULL", [jobId])).rowCount > 0
+        && (await pool.query("SELECT 1 FROM job_dept_transfer WHERE job_id = $1 AND transferred", [jobId])).rowCount === 0;
+    }
+    if (!job || job.status === "CANCELLED" || (!job.isCompleted && !early)) return res.json({ sent: false, reason: "not completed" });
     // the job is finished: its status becomes COMPLETED (the Jobs dashboard / tables show it)
-    if (job.status !== "COMPLETED") await pool.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status IS DISTINCT FROM 'CANCELLED'", [root]);
+    if (!early && job.status !== "COMPLETED") await pool.query("UPDATE job SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status IS DISTINCT FROM 'CANCELLED'", [root]);
     const first = await pool.query("INSERT INTO job_invoice_notice (job_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING job_id", [root]);
     if (!first.rowCount) return res.json({ sent: false, reason: "already sent" });
     const invId = await createInvoice(pool, root, currentUserId(req)).catch(() => null);
@@ -2125,7 +2135,7 @@ router.post("/jobs/:id/notify-ready", authenticateToken, async (req, res) => {
       `SELECT DISTINCT u.id FROM admin_user u JOIN admin_role r ON r.id = u.role_id
         WHERE r.privileges::text[] && $1::text[] AND COALESCE(r.status, 'active') = 'active'`, [ids.map(String)]);
     for (const u of users.rows) {
-      await sendPushToUser(u.id, { title: "Job completed · invoice ready", body: `${job.jobNo} · ${job.regNo}: ${job.customerName}${inv ? ` · ${inv.no}` : ""}${inv && inv.balance > 0 ? ` · balance LKR ${inv.balance.toLocaleString("en-LK", { minimumFractionDigits: 2 })}` : ""}`, url });
+      await sendPushToUser(u.id, { title: early ? "Invoice ready" : "Job completed · invoice ready", body: `${job.jobNo} · ${job.regNo}: ${job.customerName}${inv ? ` · ${inv.no}` : ""}${inv && inv.balance > 0 ? ` · balance LKR ${inv.balance.toLocaleString("en-LK", { minimumFractionDigits: 2 })}` : ""}`, url });
     }
     return res.json({ sent: true, users: users.rowCount });
   } catch (e) { console.error("notify ready:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
@@ -2170,7 +2180,7 @@ router.put("/jobs/:id/consultant", authenticateToken, async (req, res) => {
   let pushed = false;
   try {
     if (!sendPushToUser) console.error("consultant push: the push file (exports sendPushToUser) was not found in this folder");
-    else { await sendPushToUser(newId, { title: "Job assigned to you", body: `${info.job.jobNo}${info.job.regNo ? ` · ${info.job.regNo}` : ""}: the consultant of this job was changed to you`, tag: `job-assigned-${jobId}` }); pushed = true; }
+    else { await sendPushToUser(newId, { title: "Job assigned to you", body: `${info.job.jobNo}${info.job.regNo ? ` · ${info.job.regNo}` : ""}: the consultant of this job was changed to you`, tag: `job-assigned-${jobId}`, url: `${process.env.JOBS_PUSH_URL || process.env.PUSH_CLICK_URL || "/"}?jobNo=${encodeURIComponent(info.job.jobNo)}` }); pushed = true; }
   } catch (e) { console.error("consultant push:", e.message); }
   return res.json({ ok: true, consultantName: info.con.name, pushed });
 });
@@ -2301,15 +2311,21 @@ router.get("/damaged", authenticateToken, async (req, res) => {
 // ---------- Day close (the cash count at the end of the day) ----------
 // All the figures of a day: money received per method (by payment date), money given back per method (refunds of returns, by return date), the cash that should be in the drawer.
 async function dayFigures(db, date) {
-  const [pay, ref, sale, ret, close, prev] = await Promise.all([
+  const [pay, ref, sale, ret, close, prev, byAcc] = await Promise.all([
     db.query("SELECT method, COUNT(*)::int AS n, COALESCE(SUM(amount), 0)::float AS v FROM invoice_payment WHERE voided_at IS NULL AND paid_at = $1::date GROUP BY method", [date]),
     db.query("SELECT refund_method AS method, COUNT(*)::int AS n, COALESCE(SUM(refund_amount), 0)::float AS v FROM sales_return WHERE refund_amount > 0 AND created_at::date = $1::date GROUP BY refund_method", [date]),
     db.query("SELECT COUNT(*)::int AS n, COALESCE(SUM(CASE WHEN gross_total = 0 THEN total + returned_amount ELSE gross_total END), 0)::float AS v FROM invoice WHERE status <> 'CANCELLED' AND created_at::date = $1::date", [date]),
     db.query("SELECT COUNT(*)::int AS n, COALESCE(SUM(total_value), 0)::float AS v, COALESCE(SUM(transfer_amount), 0)::float AS t FROM sales_return WHERE created_at::date = $1::date", [date]),
     db.query(`SELECT d.id, to_char(d.close_date, 'YYYY-MM-DD') AS date, d.opening_cash::float AS opening, d.cash_received::float AS "cashReceived", d.cash_refunded::float AS "cashRefunded", d.expected_cash::float AS expected, d.counted_cash::float AS counted,
-                     d.difference::float AS difference, COALESCE(d.note, '') AS note, d.closed_at AS "closedAt", trim(concat(u.first_name, ' ', u.last_name)) AS "closedBy"
+                     d.difference::float AS difference, COALESCE(d.note, '') AS note, d.closed_at AS "closedAt", trim(concat(u.first_name, ' ', u.last_name)) AS "closedBy",
+                     d.cash_moved::float AS moved, COALESCE(d.moved_to, '') AS "movedTo", d.moved_account_id AS "movedAccountId", d.moved_split AS "movedSplit"
                 FROM day_close d LEFT JOIN admin_user u ON u.id = d.closed_by WHERE d.close_date = $1::date AND d.is_active`, [date]),
     db.query("SELECT to_char(close_date, 'YYYY-MM-DD') AS date, counted_cash::float AS counted FROM day_close WHERE is_active AND close_date < $1::date ORDER BY close_date DESC LIMIT 1", [date]),
+    // which bank / cash account each payment of the day was booked on (Finance > Bank Accounts). A payment with no account (a cheque not cleared yet, nothing booked) has account = null.
+    db.query(`SELECT p.method, a.id AS "accountId", a.bank_name || CASE WHEN a.account_no IS NOT NULL THEN ' - ' || a.account_no ELSE '' END AS label, a.kind, COUNT(*)::int AS n, COALESCE(SUM(p.amount), 0)::float AS v
+                FROM invoice_payment p LEFT JOIN bank_account_txn t ON t.payment_id = p.id AND t.kind = 'PAYMENT' AND t.voided_at IS NULL LEFT JOIN bank_account a ON a.id = t.account_id
+               WHERE p.voided_at IS NULL AND p.paid_at = $1::date AND p.method NOT IN ('CREDIT', 'EXCHANGE')
+               GROUP BY p.method, a.id, a.bank_name, a.account_no, a.kind ORDER BY p.method, v DESC`, [date]).catch(() => ({ rows: [] })),
   ]);
   const P = pay.rows, F = ref.rows;
   const methods = [...new Set([...P.map((x) => x.method), ...F.map((x) => x.method)])].filter((m) => m !== "CREDIT" && m !== "EXCHANGE")
@@ -2319,10 +2335,10 @@ async function dayFigures(db, date) {
   const closed = close.rows[0] || null;
   const opening = closed ? closed.opening : (prev.rows[0]?.counted ?? 0);
   return {
-    date, methods, onCredit: r2(P.find((x) => x.method === "CREDIT")?.v || 0), exchange: r2(P.find((x) => x.method === "EXCHANGE")?.v || 0),
+    date, methods, byAccount: byAcc.rows.map((x) => ({ method: x.method, accountId: x.accountId, label: x.label, kind: x.kind, n: x.n, amount: r2(x.v) })), onCredit: r2(P.find((x) => x.method === "CREDIT")?.v || 0), exchange: r2(P.find((x) => x.method === "EXCHANGE")?.v || 0),
     sales: { invoices: sale.rows[0].n, value: r2(sale.rows[0].v) }, returns: { n: ret.rows[0].n, value: r2(ret.rows[0].v) },
     received: r2(methods.reduce((a, m) => a + m.received, 0)), refunded: r2(methods.reduce((a, m) => a + m.refunded, 0)),
-    cash: { opening: r2(opening), received: cashReceived, refunded: cashRefunded, expected: r2(opening + cashReceived - cashRefunded) },
+    cash: { opening: r2(opening), received: cashReceived, refunded: cashRefunded, moved: closed ? r2(closed.moved) : 0, expected: r2(opening + cashReceived - cashRefunded - (closed ? closed.moved : 0)) },
     suggestedOpening: r2(prev.rows[0]?.counted ?? 0), previousClose: prev.rows[0]?.date || null, close: closed,
   };
 }
@@ -2345,7 +2361,8 @@ router.get("/day-close/history", authenticateToken, async (req, res) => {
   try {
     const r = await pool.query(
       `SELECT d.id, to_char(d.close_date, 'YYYY-MM-DD') AS date, d.expected_cash::float AS expected, d.counted_cash::float AS counted, d.difference::float AS difference, d.is_active AS "isActive",
-              d.closed_at AS "closedAt", trim(concat(u.first_name, ' ', u.last_name)) AS "closedBy", COALESCE(d.note, '') AS note, COALESCE(d.reopen_reason, '') AS "reopenReason"
+              d.closed_at AS "closedAt", trim(concat(u.first_name, ' ', u.last_name)) AS "closedBy", COALESCE(d.note, '') AS note, COALESCE(d.reopen_reason, '') AS "reopenReason",
+              d.cash_moved::float AS moved, COALESCE(d.moved_to, '') AS "movedTo"
          FROM day_close d LEFT JOIN admin_user u ON u.id = d.closed_by ORDER BY d.close_date DESC, d.id DESC LIMIT 30`);
     return res.json(r.rows);
   } catch (e) { console.error("day close history:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
@@ -2359,17 +2376,39 @@ router.post("/day-close", authenticateToken, async (req, res) => {
   const opening = money(b.openingCash ?? 0), counted = money(b.countedCash);
   if (Number.isNaN(opening)) return res.status(400).json({ message: "Enter the opening cash" });
   if (b.countedCash === undefined || b.countedCash === null || String(b.countedCash).trim() === "" || Number.isNaN(counted)) return res.status(400).json({ message: "Enter the cash you counted" });
+  // the cash taken out of the drawer: one or more parts { accountId?, to?, amount } (an account of Finance > Bank Accounts, or a typed name). The old single movedCash / movedAccountId / movedTo still works.
+  let parts = Array.isArray(b.moves) ? b.moves : (b.movedCash !== undefined && b.movedCash !== null && String(b.movedCash).trim() !== "" ? [{ amount: b.movedCash, accountId: b.movedAccountId, to: b.movedTo }] : []);
+  parts = parts.filter((p) => p && Number(p.amount) > 0);
+  if (parts.length > 10) return res.status(400).json({ message: "Too many accounts (10 at most)" });
+  const split = [];
+  for (const p of parts) {
+    const amt = money(p.amount);
+    if (Number.isNaN(amt) || !(amt > 0)) return res.status(400).json({ message: "Enter a valid amount for the cash moved out" });
+    const aid = p.accountId ? toInt(p.accountId) : NaN;
+    split.push({ amount: amt, accountId: Number.isInteger(aid) ? aid : null, to: clean(p.to)?.slice(0, 120) || null });
+  }
+  const moved = r2(split.reduce((a, x) => a + x.amount, 0));
+  let movedTo = null, movedAcc = null;
   try {
+    for (const x of split) {
+      if (x.accountId) {
+        const a = (await pool.query("SELECT bank_name || CASE WHEN account_no IS NOT NULL THEN ' - ' || account_no ELSE '' END AS label FROM bank_account WHERE id = $1", [x.accountId]).catch(() => ({ rows: [] }))).rows[0];
+        if (!a) return res.status(400).json({ message: "The account the cash was moved to was not found" });
+        x.to = String(a.label).slice(0, 120);
+      } else if (!x.to) return res.status(400).json({ message: "Select the account (or write where) for every amount moved out" });
+    }
+    if (split.length) { movedTo = (split.length === 1 ? split[0].to : split.map((x) => `${x.to}: ${fmtMoney(x.amount)}`).join("; ")).slice(0, 500); movedAcc = split.length === 1 ? split[0].accountId : null; }
     const future = (await pool.query("SELECT $1::date > CURRENT_DATE + 1 AS f", [date])).rows[0].f;
     if (future) return res.status(400).json({ message: "A day that has not come yet cannot be closed" });
     const f = await dayFigures(pool, date);
     if (f.close) return res.status(409).json({ message: "This day is already closed" });
-    const expected = r2(opening + f.cash.received - f.cash.refunded), diff = r2(counted - expected);
+    if (moved > r2(opening + f.cash.received - f.cash.refunded) + 0.004) return res.status(400).json({ message: "The cash moved out is more than the cash that was in the drawer" });
+    const expected = r2(opening + f.cash.received - f.cash.refunded - moved), diff = r2(counted - expected);
     const note = clean(b.note)?.slice(0, 500) || null;
     if (Math.abs(diff) > 0.004 && !note) return res.status(400).json({ message: `The counted cash is ${diff < 0 ? "short" : "over"} by Rs. ${Math.abs(diff).toFixed(2)}: write a note` });
     await pool.query(   // the unique index (one open record per day) stops two people closing the same day at once
-      `INSERT INTO day_close (close_date, opening_cash, cash_received, cash_refunded, expected_cash, counted_cash, difference, note, snapshot, closed_by) VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)`,
-      [date, opening, f.cash.received, f.cash.refunded, expected, counted, diff, note, JSON.stringify({ methods: f.methods, onCredit: f.onCredit, exchange: f.exchange, sales: f.sales, returns: f.returns }), currentUserId(req)]);
+      `INSERT INTO day_close (close_date, opening_cash, cash_received, cash_refunded, expected_cash, counted_cash, difference, note, snapshot, closed_by, cash_moved, moved_to, moved_account_id, moved_split) VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14::jsonb)`,
+      [date, opening, f.cash.received, f.cash.refunded, expected, counted, diff, note, JSON.stringify({ methods: f.methods, onCredit: f.onCredit, exchange: f.exchange, sales: f.sales, returns: f.returns, moved }), currentUserId(req), moved, moved > 0 ? movedTo : null, Number.isInteger(movedAcc) ? movedAcc : null, moved > 0 ? JSON.stringify(split) : null]);
     return res.status(201).json({ ok: true, ...(await dayFigures(pool, date)) });
   } catch (e) {
     if (e.code === "23505") return res.status(409).json({ message: "This day is already closed" });

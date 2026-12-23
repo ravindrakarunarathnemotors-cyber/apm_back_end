@@ -1140,6 +1140,7 @@ router.get("/departments", authenticateToken, async (req, res) => {
 ------------------------------------------------------------------- */
 router.get("/consultants", authenticateToken, async (req, res) => {
   try {
+    const meId = Number(req.user?.user_id ?? req.user?.id);   // isMe: the logged-in user is this consultant (the CRM page then opens the registration form directly)
     const result = await pool.query(
       `SELECT id, first_name, last_name, username, mobile, email, profile_image
        FROM admin_user
@@ -1154,6 +1155,7 @@ router.get("/consultants", authenticateToken, async (req, res) => {
         mobile: u.mobile,
         email: u.email,
         profileImage: u.profile_image,
+        isMe: Number.isInteger(meId) && u.id === meId,
       }))
     );
   } catch (error) {
