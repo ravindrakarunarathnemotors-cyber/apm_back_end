@@ -369,7 +369,6 @@ router.post("/jobs/:id/spare-parts/complete", authenticateToken, async (req, res
     const h = await client.query("SELECT no_parts_needed, completed_at FROM job_spare_parts WHERE job_id = $1 FOR UPDATE", [jobId]);
     if (h.rows[0].completed_at) { await client.query("ROLLBACK"); return res.status(409).json({ message: "Already completed" }); }
     const n = await client.query("SELECT COUNT(*)::int AS n FROM job_spare_part WHERE job_id = $1 AND extra_scope_id IS NULL", [jobId]);
-    if (n.rows[0].n === 0 && !h.rows[0].no_parts_needed) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Add the spare parts, or tick 'No spare parts needed'" }); }
       // the parts / quotation requests must be uploaded to Inventory & Spare Parts first
       if (n.rows[0].n > 0 || (await client.query("SELECT 1 FROM job_spare_quote WHERE job_id = $1 AND extra_scope_id IS NULL LIMIT 1", [jobId])).rowCount > 0) {
         const up = await client.query(

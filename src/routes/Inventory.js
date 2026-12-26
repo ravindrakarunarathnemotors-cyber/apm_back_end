@@ -15,6 +15,13 @@ const router = express.Router();
 // Sub categories: inventory_category.parent_id (NULL = main category). Runs once at start; safe to run again.
 pool.query("ALTER TABLE job_spare_parts ADD COLUMN IF NOT EXISTS drying_issued_notified_at timestamptz").catch((e) => console.error("drying_issued_notified_at column:", e.message));   // Wash Drying Area: the consultant was told that Inventory issued everything
 pool.query("ALTER TABLE stock_movement ADD COLUMN IF NOT EXISTS technician_signature text").catch((e) => console.error("technician_signature column:", e.message));   // the technician's signature when a part is issued (PNG data URL)
+// Stock issued to a DEPARTMENT (not to a job): the movement keeps the department id, so reports and returns do not depend on the department name.
+pool.query("ALTER TABLE stock_movement ADD COLUMN IF NOT EXISTS department_id integer REFERENCES department(id) ON DELETE SET NULL")
+  .then(() => pool.query("CREATE INDEX IF NOT EXISTS stock_movement_dept_idx ON stock_movement (department_id, created_at) WHERE department_id IS NOT NULL"))
+  .then(() => pool.query(   // earlier department issues / returns only had the department NAME in ref_no: link them once
+    `UPDATE stock_movement m SET department_id = d.id FROM department d
+      WHERE m.department_id IS NULL AND m.job_id IS NULL AND m.move_type IN ('ISSUE', 'RETURN') AND m.ref_no IS NOT NULL AND lower(btrim(m.ref_no)) = lower(btrim(d.name))`))
+  .catch((e) => console.error("stock_movement.department_id:", e.code, e.message));
 pool.query("ALTER TABLE inventory_category ADD COLUMN IF NOT EXISTS parent_id integer REFERENCES inventory_category(id) ON DELETE SET NULL")
   .catch((e) => console.error("inventory_category.parent_id:", e.code, e.message));
 // Item master: manufacturer, country of origin, HS code, QR code, warranty (months), material classification
@@ -120,7 +127,7 @@ async function layerSync(client, partId) {       // item's current price / cost 
 // the technician's signature (PNG data URL from the signature pad); anything else is ignored
 const cleanSignature = (v) => (typeof v === "string" && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(v) && v.length <= 300000 ? v : null);
 
-async function postMovement(client, { partId, locationId, type, qty, unitCost = 0, sellPrice = 0, jobId = null, refNo = null, note = null, userId = null, technician = null, signature = null, batchNo = null, expiry = null, skipBatch = false }) {
+async function postMovement(client, { partId, locationId, type, qty, unitCost = 0, sellPrice = 0, jobId = null, refNo = null, note = null, userId = null, technician = null, signature = null, batchNo = null, expiry = null, skipBatch = false, departmentId = null }) {
   await client.query("INSERT INTO stock_balance (part_id, location_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", [partId, locationId]);
   const b = await client.query("SELECT qty_on_hand::float AS q FROM stock_balance WHERE part_id = $1 AND location_id = $2 FOR UPDATE", [partId, locationId]);
   const part = await client.query("SELECT id, stock_qty::float AS total, avg_cost::float AS avg, price::float AS price, track_batch FROM spare_part WHERE id = $1 FOR UPDATE", [partId]);
@@ -139,9 +146,9 @@ async function postMovement(client, { partId, locationId, type, qty, unitCost = 
   else await client.query("INSERT INTO stock_layer (part_id, location_id, qty_in, qty_left, unit_cost, sell_price, ref_no, move_type) VALUES ($1,$2,$3,$3,$4,$5,$6,$7)", [partId, locationId, qty, moveCost, sellPrice > 0 ? sellPrice : part.rows[0].price, refNo, type]);
 
   await client.query(
-    `INSERT INTO stock_movement (part_id, location_id, move_type, qty, unit_cost, job_id, ref_no, note, created_by, technician, technician_signature)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-    [partId, locationId, type, qty, moveCost, jobId, refNo, note, userId, technician, signature]);
+    `INSERT INTO stock_movement (part_id, location_id, move_type, qty, unit_cost, job_id, ref_no, note, created_by, technician, technician_signature, department_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [partId, locationId, type, qty, moveCost, jobId, refNo, note, userId, technician, signature, departmentId]);
   if (part.rows[0].track_batch && !skipBatch) {      // oil / coolant / brake fluid ... : keep batch + expiry
     if (qty < 0) await consumeBatches(client, partId, locationId, -qty);
     else await addBatch(client, partId, locationId, qty, batchNo || (type === "GRN" ? "NO-BATCH" : type === "RETURN" ? "RETURNED" : "OTHER"), expiry, moveCost);
@@ -477,8 +484,8 @@ router.get("/inventory/items/:id/movements", authenticateToken, async (req, res)
     const [m, b] = await Promise.all([
       pool.query(
         `SELECT m.id, m.move_type AS type, m.qty::float AS qty, m.unit_cost::float AS "unitCost", m.ref_no AS "refNo", m.note, m.created_at AS "createdAt",
-                l.name AS location, j.job_no AS "jobNo", trim(concat(u.first_name, ' ', u.last_name)) AS "by"
-         FROM stock_movement m JOIN stock_location l ON l.id = m.location_id LEFT JOIN job j ON j.id = m.job_id LEFT JOIN admin_user u ON u.id = m.created_by
+                l.name AS location, j.job_no AS "jobNo", m.technician, dp.name AS department, trim(concat(u.first_name, ' ', u.last_name)) AS "by"
+         FROM stock_movement m JOIN stock_location l ON l.id = m.location_id LEFT JOIN job j ON j.id = m.job_id LEFT JOIN department dp ON dp.id = m.department_id LEFT JOIN admin_user u ON u.id = m.created_by
          WHERE m.part_id = $1 ORDER BY m.id DESC LIMIT 200`, [id]),
       pool.query(`SELECT l.name AS location, b.qty_on_hand::float AS "onHand", b.qty_reserved::float AS reserved
                   FROM stock_balance b JOIN stock_location l ON l.id = b.location_id WHERE b.part_id = $1 ORDER BY l.id`, [id]),
@@ -506,12 +513,39 @@ router.post("/inventory/movements", authenticateToken, async (req, res) => {
   if (type === "GRN" && cost <= 0) return res.status(400).json({ message: "Enter the unit cost" });
   const sellPrice = toMoney(b.sellPrice ?? 0);
   const signed = ["ISSUE", "SCRAP"].includes(type) ? -amount : amount;
+  const jobId = toInt(b.jobId) || null;
+  const technician = clean(b.technician)?.slice(0, 80) || null;
+  const signature = type === "ISSUE" ? cleanSignature(b.technicianSignature) : null;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    let refNo = clean(b.refNo)?.slice(0, 60) || null, departmentId = null;
+    // ISSUE without a job = stock for a DEPARTMENT: the department, the technician who takes it and his / her signature are all required
+    if (type === "ISSUE" && !jobId) {
+      const wanted = toInt(b.departmentId);
+      const d = Number.isInteger(wanted)
+        ? (await client.query("SELECT id, name FROM department WHERE id = $1", [wanted])).rows[0]
+        : refNo ? (await client.query("SELECT id, name FROM department WHERE lower(btrim(name)) = lower(btrim($1)) ORDER BY id LIMIT 1", [refNo])).rows[0] : null;   // older screens sent only the name
+      if (!d) throw fail(400, "Select the department (or a running job) the stock goes to");
+      if (!technician) throw fail(400, "Select the technician who takes the part");
+      if (!signature) throw fail(400, "The signature of the person who takes the part is required");
+      departmentId = d.id; refNo = d.name.slice(0, 60);
+    }
+    // RETURN from a department: only what was issued to that department and not yet returned can come back
+    if (type === "RETURN" && !jobId && Number.isInteger(toInt(b.departmentId))) {
+      const d = (await client.query("SELECT id, name FROM department WHERE id = $1", [toInt(b.departmentId)])).rows[0];
+      if (!d) throw fail(400, "Select the department");
+      await client.query("SELECT pg_advisory_xact_lock($1, $2)", [partId, d.id]);       // two returns at the same moment cannot both pass the check
+      const net = Number((await client.query(
+        `SELECT COALESCE(SUM(CASE WHEN move_type = 'ISSUE' THEN -qty WHEN move_type = 'RETURN' THEN -qty ELSE 0 END), 0)::float AS n
+           FROM stock_movement WHERE part_id = $1 AND department_id = $2 AND job_id IS NULL AND move_type IN ('ISSUE', 'RETURN')`, [partId, d.id])).rows[0].n) || 0;
+      if (net <= 0) throw fail(400, `Nothing is issued to ${d.name} (or it is all returned already)`);
+      if (amount > net + 0.0001) throw fail(400, `Only ${net} is issued to ${d.name} and not returned yet`);
+      departmentId = d.id; refNo = d.name.slice(0, 60);
+    }
     await postMovement(client, {
-      partId, locationId, type, qty: signed, unitCost: cost, sellPrice: Number.isNaN(sellPrice) ? 0 : sellPrice, jobId: toInt(b.jobId) || null, refNo: clean(b.refNo)?.slice(0, 60) || null, note, userId: currentUserId(req),
-      technician: clean(b.technician)?.slice(0, 80) || null, signature: type === "ISSUE" ? cleanSignature(b.technicianSignature) : null, batchNo: clean(b.batchNo)?.slice(0, 60) || null, expiry: clean(b.expiryDate) || null,
+      partId, locationId, type, qty: signed, unitCost: cost, sellPrice: Number.isNaN(sellPrice) ? 0 : sellPrice, jobId, refNo, note, userId: currentUserId(req),
+      technician, signature, batchNo: clean(b.batchNo)?.slice(0, 60) || null, expiry: clean(b.expiryDate) || null, departmentId,
     });
     await client.query("COMMIT");
     return res.status(201).json({ message: "Stock updated" });
@@ -521,6 +555,57 @@ router.post("/inventory/movements", authenticateToken, async (req, res) => {
     console.error("post movement:", e.code, e.message, "| body:", JSON.stringify({ type, partId, locationId, qty: b.qty, unitCost: b.unitCost, sellPrice: b.sellPrice, batchNo: b.batchNo, expiryDate: b.expiryDate }), "| where:", e.where || e.routine || "");
     return res.status(500).json({ message: "Server error" });
   } finally { client.release(); }
+});
+
+/* ===================== stock issued to departments ===================== */
+// GET /inventory/items/:id/department-stock  -> what each department still holds of this item (issued - returned > 0): the Return form lists these
+router.get("/inventory/items/:id/department-stock", authenticateToken, async (req, res) => {
+  const id = toInt(req.params.id); if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid item" });
+  try {
+    const r = await pool.query(
+      `SELECT m.department_id AS "departmentId", d.name AS department,
+              COALESCE(SUM(-m.qty) FILTER (WHERE m.move_type = 'ISSUE'), 0)::float AS issued, COALESCE(SUM(m.qty) FILTER (WHERE m.move_type = 'RETURN'), 0)::float AS returned,
+              (-SUM(m.qty))::float AS net
+         FROM stock_movement m JOIN department d ON d.id = m.department_id
+        WHERE m.part_id = $1 AND m.job_id IS NULL AND m.move_type IN ('ISSUE', 'RETURN')
+        GROUP BY m.department_id, d.name HAVING -SUM(m.qty) > 0 ORDER BY d.name`, [id]);
+    return res.json(r.rows);
+  } catch (e) { console.error("department stock:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
+// GET /inventory/department-issues?from=&to=&departmentId=&q=&technician=
+//   -> { summary: per department, byItem: per department + item, rows: every issue / return (newest first), totals }
+// Only stock issued to a department (no job). value = cost of what left (FIFO cost at the time) minus the cost of what came back.
+router.get("/inventory/department-issues", authenticateToken, async (req, res) => {
+  const dateOk = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : null);
+  const from = dateOk(req.query.from), to = dateOk(req.query.to), dep = toInt(req.query.departmentId), q = clean(req.query.q), tech = clean(req.query.technician);
+  const args = [from, to, Number.isInteger(dep) ? dep : null, q, tech];
+  const where = `m.department_id IS NOT NULL AND m.job_id IS NULL AND m.move_type IN ('ISSUE', 'RETURN')
+       AND ($1::date IS NULL OR m.created_at::date >= $1::date) AND ($2::date IS NULL OR m.created_at::date <= $2::date) AND ($3::int IS NULL OR m.department_id = $3)
+       AND ($4::text IS NULL OR p.name ILIKE '%' || $4 || '%' OR p.part_no ILIKE '%' || $4 || '%') AND ($5::text IS NULL OR m.technician ILIKE '%' || $5 || '%')`;
+  const from_ = `FROM stock_movement m JOIN spare_part p ON p.id = m.part_id JOIN department d ON d.id = m.department_id`;
+  try {
+    const [sum, items, rows] = await Promise.all([
+      pool.query(
+        `SELECT m.department_id AS "departmentId", d.name AS department, COUNT(DISTINCT m.part_id)::int AS items,
+                COALESCE(SUM(-m.qty) FILTER (WHERE m.move_type = 'ISSUE'), 0)::float AS issued, COALESCE(SUM(m.qty) FILTER (WHERE m.move_type = 'RETURN'), 0)::float AS returned,
+                COALESCE(SUM(m.qty * m.unit_cost) * -1, 0)::float AS value, MAX(m.created_at) AS "lastAt"
+           ${from_} WHERE ${where} GROUP BY m.department_id, d.name ORDER BY d.name`, args),
+      pool.query(
+        `SELECT m.department_id AS "departmentId", d.name AS department, p.id AS "partId", p.name AS item, p.part_no AS "partNo", p.unit,
+                COALESCE(SUM(-m.qty) FILTER (WHERE m.move_type = 'ISSUE'), 0)::float AS issued, COALESCE(SUM(m.qty) FILTER (WHERE m.move_type = 'RETURN'), 0)::float AS returned,
+                COALESCE(SUM(m.qty * m.unit_cost) * -1, 0)::float AS value
+           ${from_} WHERE ${where} GROUP BY m.department_id, d.name, p.id, p.name, p.part_no, p.unit ORDER BY d.name, p.name`, args),
+      pool.query(
+        `SELECT m.id, m.created_at AS "createdAt", m.move_type AS type, abs(m.qty)::float AS qty, m.unit_cost::float AS "unitCost", (abs(m.qty) * m.unit_cost)::float AS value,
+                m.department_id AS "departmentId", d.name AS department, p.name AS item, p.part_no AS "partNo", p.unit, l.name AS location, m.technician, m.note,
+                (m.technician_signature IS NOT NULL) AS "hasSignature", trim(concat(u.first_name, ' ', u.last_name)) AS "by"
+           ${from_} JOIN stock_location l ON l.id = m.location_id LEFT JOIN admin_user u ON u.id = m.created_by
+          WHERE ${where} ORDER BY m.id DESC LIMIT 2000`, args),
+    ]);
+    const tot = sum.rows.reduce((a, x) => ({ issued: a.issued + x.issued, returned: a.returned + x.returned, value: a.value + x.value }), { issued: 0, returned: 0, value: 0 });
+    return res.json({ summary: sum.rows, byItem: items.rows, rows: rows.rows, truncated: rows.rowCount >= 2000, totals: { issued: tot.issued, returned: tot.returned, value: Math.round(tot.value * 100) / 100, departments: sum.rowCount } });
+  } catch (e) { console.error("department issues:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
 /* ===================== dashboard (Inventory & Spare Parts) ===================== */
@@ -613,8 +698,8 @@ router.get("/inventory/movements/:id/signature", authenticateToken, async (req, 
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
   try {
     const r = await pool.query(
-      `SELECT m.id, m.technician, m.technician_signature AS signature, (-m.qty)::float AS qty, m.created_at AS "createdAt", p.name AS part, j.job_no AS "jobNo"
-         FROM stock_movement m JOIN spare_part p ON p.id = m.part_id LEFT JOIN job j ON j.id = m.job_id
+      `SELECT m.id, m.technician, m.technician_signature AS signature, (-m.qty)::float AS qty, m.created_at AS "createdAt", p.name AS part, j.job_no AS "jobNo", dp.name AS department
+         FROM stock_movement m JOIN spare_part p ON p.id = m.part_id LEFT JOIN job j ON j.id = m.job_id LEFT JOIN department dp ON dp.id = m.department_id
         WHERE m.id = $1 AND m.move_type = 'ISSUE'`, [id]);
     if (!r.rowCount) return res.status(404).json({ message: "Not found" });
     return res.json(r.rows[0]);
@@ -731,9 +816,9 @@ router.get("/inventory/movements", authenticateToken, async (req, res) => {
   try {
     const r = await pool.query(
       `SELECT m.id, m.move_type AS type, m.qty::float AS qty, m.unit_cost::float AS "unitCost", m.ref_no AS "refNo", m.note, m.created_at AS "createdAt",
-              p.name AS item, p.unit, l.name AS location, j.job_no AS "jobNo", m.technician, trim(concat(u.first_name, ' ', u.last_name)) AS "by"
+              p.name AS item, p.unit, l.name AS location, j.job_no AS "jobNo", m.technician, dp.name AS department, trim(concat(u.first_name, ' ', u.last_name)) AS "by"
        FROM stock_movement m JOIN spare_part p ON p.id = m.part_id JOIN stock_location l ON l.id = m.location_id
-       LEFT JOIN job j ON j.id = m.job_id LEFT JOIN admin_user u ON u.id = m.created_by
+       LEFT JOIN job j ON j.id = m.job_id LEFT JOIN department dp ON dp.id = m.department_id LEFT JOIN admin_user u ON u.id = m.created_by
        WHERE ($1::text IS NULL OR m.move_type = $1) AND ($2::text IS NULL OR p.name ILIKE '%' || $2 || '%' OR m.ref_no ILIKE '%' || $2 || '%' OR j.job_no ILIKE '%' || $2 || '%')
        ORDER BY m.id DESC LIMIT 300`, [type, q]);
     return res.json(r.rows);

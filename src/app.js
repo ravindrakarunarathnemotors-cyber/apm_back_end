@@ -48,6 +48,7 @@ const expense= require("./routes/expense");
 const payable= require("./routes/payable");
 const inspection_sheet= require("./routes/inspection_sheet");
 const job_reports= require("./routes/job_reports");
+const dashboard= require("./routes/dashboard.routes");
 
 
 require('dotenv').config();
@@ -163,6 +164,7 @@ app.use("/expense-api", expense);
 app.use("/payables-api", payable); 
 app.use("/inspection_sheet", inspection_sheet); 
 app.use("/job_reports", job_reports); 
+app.use("/dashboard", dashboard); 
 
 
 

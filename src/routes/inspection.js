@@ -144,7 +144,8 @@ async function loadAll(db, job) {
   const of = (k) => items.rows.filter((r) => r.kind === k).map((r) => r.description);
   const active = repairs.rows.filter((r) => r.status === "ACTIVE");
   const main = concerns.rows.filter((r) => r.name && r.level === "MAIN").map((r) => ({ title: r.listTitle, name: r.name }));
-  const sub = concerns.rows.filter((r) => r.name && r.level !== "MAIN")   // everything picked in Customer Concern recording that is not the main concern.map((r) => ({ title: r.listTitle, name: r.name }));
+  // everything picked in Customer Concern recording that is not the main concern
+  const sub = concerns.rows.filter((r) => r.name && r.level !== "MAIN").map((r) => ({ title: r.listTitle, name: r.name }));
   return {
     inspection: ins.rows[0] || null,
     faults: of("FAULT"), identifiedFaults: of("IDENTIFIED_FAULT"), rootCauses: of("ROOT_CAUSE"),
@@ -221,7 +222,6 @@ router.put("/jobs/:id/inspection", authenticateToken, async (req, res) => {
   const signatureImage = clean(b.signatureImage);
   if (signatureImage && (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(signatureImage) || signatureImage.length > 400000)) return res.status(400).json({ message: "The signature image is not valid" });
   if (complete) {
-    if (!testRun) return res.status(400).json({ message: "Select whether a test run is necessary" });
     if (faultsFound === null) return res.status(400).json({ message: "Select Record Faults or No Faults Found" });
     if (faultsFound && faults.length === 0) return res.status(400).json({ message: "Record at least one fault" });
     if (!signerName || signerName.length < 2 || signerName.length > 100) return res.status(400).json({ message: "Enter the head mechanic name" });
@@ -247,7 +247,6 @@ router.put("/jobs/:id/inspection", authenticateToken, async (req, res) => {
     if (mergeSpare) {
       const sp = await client.query("SELECT COUNT(*)::int AS n FROM job_spare_part WHERE job_id = $1 AND extra_scope_id IS NULL", [jobId]);
       const hd = await client.query("SELECT no_parts_needed FROM job_spare_parts WHERE job_id = $1", [jobId]);
-      if (sp.rows[0].n === 0 && !hd.rows[0]?.no_parts_needed) { await client.query("ROLLBACK"); return res.status(400).json({ message: "Add the spare parts, or tick 'No spare parts needed'" }); }
       // the parts / quotation requests must be uploaded to Inventory & Spare Parts first
       if (sp.rows[0].n > 0 || (await client.query("SELECT 1 FROM job_spare_quote WHERE job_id = $1 AND extra_scope_id IS NULL LIMIT 1", [jobId])).rowCount > 0) {
         const up = await client.query(
