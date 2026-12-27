@@ -714,6 +714,59 @@ router.get("/list", authenticateToken, async (req, res) => {
   } catch (e) { console.error("invoice list:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
 });
 
+// ---- Send the invoice to the customer by SMS (Sales Invoice list row + the invoice window) ----
+// GET  /invoice/sms-info?ref=<job id | s<invoice id>>   -> { invoiceNo, status, total, paid, balance, phone, name, regNo }   (the number to pre-fill)
+// POST /invoice/send-sms  { ref, phone? }               -> SMS with the totals + the link of the invoice page (the same page the payment SMS links to)
+async function smsInvoiceOf(ref) {
+  const r = String(ref ?? "").trim();
+  const bySale = /^s\d+$/.test(r);
+  if (!bySale && !/^\d+$/.test(r)) return null;
+  return (await pool.query(
+    `SELECT i.id, i.invoice_no AS "invoiceNo", i.status, i.total::float AS total, i.paid_amount::float AS paid,
+            GREATEST(i.total - i.paid_amount, 0)::float AS balance, COALESCE(j.reg_no, i.sale_reg_no) AS "regNo",
+            COALESCE(NULLIF(trim(i.sale_phone), ''), NULLIF(c.alt_contact_number, ''), c.contact_number) AS phone,
+            COALESCE(NULLIF(trim(i.sale_customer_name), ''), c.customer_name) AS name
+       FROM invoice i LEFT JOIN job j ON j.id = i.job_id LEFT JOIN customer c ON c.id = COALESCE(i.sale_customer_id, j.customer_id)
+      WHERE ${bySale ? "i.id = $1" : "i.job_id = $1"}`, [bySale ? r.slice(1) : r])).rows[0] || null;
+}
+router.get("/sms-info", authenticateToken, async (req, res) => {
+  try {
+    const x = await smsInvoiceOf(req.query.ref);
+    if (!x) return res.status(404).json({ message: "Invoice not found" });
+    return res.json({ invoiceNo: x.invoiceNo, status: x.status, total: x.total, paid: x.paid, balance: x.balance, phone: x.phone || "", name: x.name || "", regNo: x.regNo || "" });
+  } catch (e) { console.error("invoice sms-info:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+router.post("/send-sms", authenticateToken, async (req, res) => {
+  try {
+    let sms = null;
+    for (const p of ["../services/sms.service", "./sms.service", "../sms.service"]) {
+      try { sms = require(p); break; } catch (e) { if (e.code !== "MODULE_NOT_FOUND" || !String(e.message).includes(`'${p}'`)) throw e; }
+    }
+    if (!sms?.sendSms) return res.status(500).json({ message: "The SMS service was not found on the server" });
+    const x = await smsInvoiceOf(req.body?.ref);
+    if (!x) return res.status(404).json({ message: "Invoice not found" });
+    if (x.status === "CANCELLED") return res.status(400).json({ message: "A cancelled invoice cannot be sent" });
+    const phone = String(req.body?.phone || x.phone || "").trim();
+    if (!sms.toSriLankaNumber?.(phone)) return res.status(400).json({ message: "Enter a valid mobile number (e.g. 0771234567)" });
+    const token = await ensureInvoiceToken(pool, x.id);
+    const app = String(process.env.PUBLIC_APP_URL || req.headers.origin || "").replace(/\/+$/, "");
+    const api = String(process.env.PUBLIC_API_URL || `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
+    const mount = req.baseUrl || "/invoice";
+    const link = app ? `${app}/invoice/${token}?p=${encodeURIComponent(mount)}` : `${api}${mount}/public/invoice/${token}`;
+    const company = (await sms.getSmsSettings?.().catch(() => null))?.companyName || "KARUNARATHNE AUTO ZONE";
+    const text = `${company}: Invoice ${x.invoiceNo}${x.regNo ? ` for ${x.regNo}` : ""}. Total ${lkr(x.total)}.`
+      + (x.paid > 0 ? ` Paid ${lkr(x.paid)}.` : "")
+      + (x.balance > 0 ? ` Balance ${lkr(x.balance)}.` : " Paid in full.") + ` View your invoice: ${link}`;
+    const out = await sms.sendSms(phone, text, { kind: "invoice" });
+    if (!out?.sent) return res.status(502).json({ message: out?.error || "The SMS could not be sent" });
+    const cl = await pool.connect();   // audit() uses a savepoint, so it needs a transaction
+    try { await cl.query("BEGIN"); await audit(cl, x.id, req, "SMS", `Invoice sent by SMS to ${out.to}`); await cl.query("COMMIT"); }
+    catch (e) { try { await cl.query("ROLLBACK"); } catch (_) { /* ignore */ } console.error("invoice sms audit:", e.message); }
+    finally { cl.release(); }
+    return res.json({ ok: true, to: out.to, invoiceNo: x.invoiceNo });
+  } catch (e) { console.error("invoice send-sms:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+
 // Re-reads the approved estimate and the approved Extra Job Scopes into every open invoice (UNPAID, no payment, job not cancelled),
 // the same refresh that happens when an invoice is opened, so the list totals are never behind.
 let syncRunning = false, syncLast = 0;
@@ -1218,7 +1271,7 @@ router.post("/jobs/:id/quotes", authenticateToken, (req, res) => withInvoice(req
 router.delete("/jobs/:id/quotes/:qid", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.sale || !root) return { error: "Only a job invoice can have third party items" };
   { const e = openError(inv); if (e) return { error: e }; }
-  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "remove invoice items"); if (d) return d; }
+  { const d = await denied(req, "edit", "remove invoice items"); if (d) return d; }   // also from the Extra Job Scope window: the privilege "Add / remove invoice items and change the VAT"
   const qid = toInt(req.params.qid);
   if (!Number.isInteger(qid)) return { error: "Invalid item" };
   const r = await db.query("DELETE FROM job_spare_quote WHERE id = $1 AND job_id = $2 AND from_invoice AND status <> 'QUOTED' RETURNING description", [qid, root]);
@@ -1374,7 +1427,7 @@ router.post("/jobs/:id/pending-items/:pid/approve", authenticateToken, (req, res
 // DELETE /jobs/:id/pending-items/:pid   the customer did not approve: the item is dropped
 router.delete("/jobs/:id/pending-items/:pid", authenticateToken, (req, res) => withInvoice(req, res, async (db, inv, root) => {
   if (inv.sale || !root) return { error: "Only a job invoice has Extra Job Scope items" };
-  if (req.body?.extraWork !== true) { const d = await denied(req, "edit", "change invoice items"); if (d) return d; }
+  { const d = await denied(req, "edit", "remove invoice items"); if (d) return d; }   // also from the Extra Job Scope window: the privilege "Add / remove invoice items and change the VAT"
   const pid = toInt(req.params.pid);
   if (!Number.isInteger(pid)) return { error: "Invalid item" };
   const row = (await db.query("DELETE FROM extra_item_approval WHERE id = $1 AND job_id = $2 RETURNING name, qty::float AS qty", [pid, root])).rows[0];
@@ -1447,7 +1500,7 @@ router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoi
   if (inv.status === "PAID") return { error: "The invoice is paid in full and locked. Void the payment first to change it." };
   if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
   const ew = req.body?.extraWork === true && !inv.sale && Boolean(root);   // extraWork: removing from the Extra work window
-  if (!ew) { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
+  { const d = await denied(req, "edit", "remove invoice items"); if (d) return d; }   // also from the Extra Job Scope window: the privilege "Add / remove invoice items and change the VAT"
   let lid = toInt(req.params.lid);
   if (!Number.isInteger(lid)) return { error: "Invalid line" };
   lid = await resolveLineId(db, inv.id, lid, req.body?.hint);
