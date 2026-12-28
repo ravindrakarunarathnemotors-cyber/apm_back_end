@@ -111,6 +111,7 @@ const DDL = [
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS base_unit numeric(14,2), ADD COLUMN IF NOT EXISTS own_markup numeric(7,2)`,   // an Extra Job Scope repair: its price BEFORE the margin, and the item's own margin % (empty = the job's repair %)   // a repair / other item added in the Extra Job Scope window: the Bay board lists it
   `CREATE TABLE IF NOT EXISTS public.extra_parts_pending (job_id integer PRIMARY KEY, items jsonb NOT NULL DEFAULT '[]'::jsonb, updated_at timestamptz NOT NULL DEFAULT now())`,   // spare part changes of the Extra Job Scope window that Inventory has not been told about yet
   `ALTER TABLE IF EXISTS public.job_spare_part ADD COLUMN IF NOT EXISTS from_invoice boolean NOT NULL DEFAULT false`,   // an inventory item added in the Extra Job Scope window: not part of the Customer Approval estimate
+  `ALTER TABLE public.job_repair_item ADD COLUMN IF NOT EXISTS invoice_removed boolean NOT NULL DEFAULT false`,   // a repair line removed in the Extra Job Scope / invoice window: the Bay board does not show it
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS spare_key varchar(60)`,   // which job spare part line this item is (P<id> = job_spare_part, E<scope>:<item> = Extra Job Scope): shows whether Inventory issued it   // the item was typed in by hand (repair item / spare part not from the lists)
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS disc_mode varchar(7) NOT NULL DEFAULT 'AMOUNT', ADD COLUMN IF NOT EXISTS disc_value numeric(14,2) NOT NULL DEFAULT 0`,
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_buyer_tin varchar(40), ADD COLUMN IF NOT EXISTS tax_buyer_name text, ADD COLUMN IF NOT EXISTS tax_buyer_address text, ADD COLUMN IF NOT EXISTS tax_buyer_tel varchar(40), ADD COLUMN IF NOT EXISTS tax_odo varchar(30), ADD COLUMN IF NOT EXISTS tax_place text`,
@@ -1157,7 +1158,7 @@ async function repairItemFor(db, root, inv, line) {
   const same = (await db.query("SELECT id FROM invoice_line WHERE invoice_id = $1 AND source = 'APPROVAL' AND kind = 'LABOUR' AND description = $2 ORDER BY sort_order, id", [inv, line.description])).rows.map((x) => x.id);
   const n = same.indexOf(line.id);
   if (n < 0) return null;
-  const items = (await db.query("SELECT id, markup_percent::float AS own FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' AND description = $2 ORDER BY id", [root, line.description])).rows;
+  const items = (await db.query("SELECT id, markup_percent::float AS own FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' AND NOT COALESCE((to_jsonb(job_repair_item)->>'invoice_removed')::boolean, false) AND description = $2 ORDER BY id", [root, line.description])).rows;
   return items[n] || null;
 }
 // where is the % of this invoice line kept?  { table: "spare"|"repair"|"scope", id, list, item, own, def }
@@ -1190,7 +1191,7 @@ async function adjustOf(db, root, lines) {
     db.query("SELECT id FROM invoice WHERE job_id = $1", [root]),
     pids.length ? db.query("SELECT id, markup_percent::float AS own FROM job_spare_part WHERE job_id = $1 AND id = ANY($2::int[])", [root, pids]) : { rows: [] },
     sids.length ? db.query("SELECT id, data FROM job_extra_scope WHERE id = ANY($1::int[])", [sids]) : { rows: [] },
-    db.query("SELECT id, description, markup_percent::float AS own FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' ORDER BY id", [root]),
+    db.query("SELECT id, description, markup_percent::float AS own FROM job_repair_item WHERE job_id = $1 AND status = 'ACTIVE' AND NOT COALESCE((to_jsonb(job_repair_item)->>'invoice_removed')::boolean, false) ORDER BY id", [root]),
     db.query("SELECT id, own_markup::float AS own FROM invoice_line WHERE invoice_id = (SELECT id FROM invoice WHERE job_id = $1) AND source = 'MANUAL' AND extra_work AND part_id IS NULL", [root]),
   ]);
   const inv = invId.rows[0]?.id, out = {}, cache = new Map();
@@ -1515,7 +1516,7 @@ router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoi
       } const x = await removeJobItem(db, inv, root, req, one); if (x !== undefined) return x; }
   }
   // a line of the approved estimate (repair price, part, quotation, extra scope) can be removed too: it is remembered, so it does not come back when the invoice is refreshed from the estimate
-  const est = (await db.query("SELECT line_key AS k, description, amount::float AS amount, spare_key FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source <> 'MANUAL'", [lid, inv.id])).rows[0];
+  const est = (await db.query("SELECT id, source, kind, line_key AS k, description, amount::float AS amount, spare_key FROM invoice_line WHERE id = $1 AND invoice_id = $2 AND source <> 'MANUAL'", [lid, inv.id])).rows[0];
   if (est) {
     { const m = /^P(\d+)$/.exec(est.spare_key || ""); if (m && !inv.sale && ((await db.query("SELECT 1 FROM job_spare_part WHERE id = $1 AND issued_qty - returned_qty > 0", [Number(m[1])]).catch(() => ({ rowCount: 0 }))).rowCount)) return { error: "This spare part is already issued from inventory. Return it to stock first (Inventory > Return to stock) to remove it." }; }
     // needs its own permission and a reason
@@ -1523,6 +1524,8 @@ router.delete("/jobs/:id/lines/:lid", authenticateToken, (req, res) => withInvoi
     const reason = clean(req.body?.reason)?.slice(0, 300);
     if (!reason || reason.length < 3) return { error: "Enter the reason for removing this item" };
     if (est.k) await db.query("INSERT INTO invoice_line_removed (invoice_id, line_key, description, amount, reason, removed_by) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (invoice_id, line_key) DO NOTHING", [inv.id, est.k, est.description, est.amount, reason, currentUserId(req)]);
+    // a repair (labour) line of the estimate: the repair item of the job is marked too, so the Bay board does not show it any more (restoring the items brings it back)
+    if (est.source === "APPROVAL" && est.kind === "LABOUR" && !est.spare_key) { const it = await repairItemFor(db, root, inv.id, est).catch(() => null); if (it) await db.query("UPDATE job_repair_item SET invoice_removed = true WHERE id = $1", [it.id]); }
     await db.query("DELETE FROM invoice_line WHERE id = $1 AND invoice_id = $2", [lid, inv.id]);
     await audit(db, inv.id, req, "ITEM_REMOVE", `Estimate item removed: ${est.description} (Rs. ${fmtMoney(est.amount)}). Reason: ${reason}`, { description: est.description, amount: est.amount, reason, fromEstimate: true });
     return null;
@@ -1550,6 +1553,7 @@ router.post("/jobs/:id/lines/restore", authenticateToken, (req, res) => withInvo
   { const d = await denied(req, "edit", "add or remove invoice items"); if (d) return d; }
   const n = (await db.query("DELETE FROM invoice_line_removed WHERE invoice_id = $1", [inv.id])).rowCount;
   if (!n) return { error: "Nothing was removed" };
+  await db.query("UPDATE job_repair_item SET invoice_removed = false WHERE job_id = $1 AND invoice_removed", [root]).catch(() => {});
   const paidRows = (await db.query("SELECT COUNT(*)::int AS n FROM invoice_payment WHERE invoice_id = $1 AND voided_at IS NULL", [inv.id])).rows[0].n;
   if (paidRows > 0) return { error: "The invoice has payments. Void them first to bring the removed items back." };
   const [pre, extra] = await Promise.all([approvalLines(pool, root), extraLines(pool, root)]);

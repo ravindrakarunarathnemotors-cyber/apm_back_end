@@ -641,7 +641,7 @@ router.get("/inventory/dashboard", authenticateToken, async (req, res) => {
         ORDER BY m.id DESC LIMIT 8`),
     ]);
     const orders = await pool.query(`
-      SELECT COUNT(*) FILTER (WHERE completed_at IS NULL AND NOT no_parts_needed)::int AS "openOrders",
+      SELECT COUNT(*) FILTER (WHERE completed_at IS NULL AND NOT no_parts_needed AND (EXISTS (SELECT 1 FROM job_spare_part hp WHERE hp.job_id = job_spare_parts.job_id AND hp.qty > 0 AND NOT ${customerProvides('hp.job_id', 'hp.id')}) OR EXISTS (SELECT 1 FROM job_spare_quote hq WHERE hq.job_id = job_spare_parts.job_id AND NOT ${customerProvides('hq.job_id', '-hq.id')})))::int AS "openOrders",
              COUNT(*) FILTER (WHERE completed_at IS NULL AND link_sent_at IS NOT NULL AND logistics_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM job_spare_part dr WHERE dr.job_id = job_spare_parts.job_id AND dr.drying_req = true))::int AS "waitingLogistics"
       FROM job_spare_parts`);
     const quotes = await pool.query(`SELECT COUNT(*) FILTER (WHERE status <> 'QUOTED')::int AS "pendingQuotes" FROM job_spare_quote q WHERE NOT ${customerProvides('q.job_id', '-q.id')}`);
@@ -737,11 +737,13 @@ router.get("/inventory/spare-orders", authenticateToken, async (req, res) => {
                                           'available', COALESCE((SELECT SUM(b.qty_on_hand - b.qty_reserved) FROM stock_balance b WHERE b.part_id = job_spare_part.part_id), 0)::float) ORDER BY id) AS lines,
                 SUM(qty * unit_price) AS total,
                 SUM((issued_qty - returned_qty) * unit_price) AS issued_value
-         FROM job_spare_part WHERE job_id = j.id AND NOT ${customerProvides('job_spare_part.job_id', 'job_spare_part.id')}) it ON true
-       WHERE ($1 = 'all')
+         FROM job_spare_part WHERE job_id = j.id AND qty > 0 AND NOT ${customerProvides('job_spare_part.job_id', 'job_spare_part.id')}) it ON true
+       WHERE (EXISTS (SELECT 1 FROM job_spare_part hp WHERE hp.job_id = j.id AND hp.qty > 0 AND NOT ${customerProvides('hp.job_id', 'hp.id')}) OR EXISTS (SELECT 1 FROM job_spare_quote hq WHERE hq.job_id = j.id AND NOT ${customerProvides('hq.job_id', '-hq.id')}))   -- a job with no spare part (none selected, or all removed) is not an order
+         AND (($1 = 'all')
           OR ($1 = 'open' AND (NOT EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) OR EXISTS (SELECT 1 FROM job_spare_part x WHERE x.job_id = j.id AND x.qty - (x.issued_qty - x.returned_qty) > 0 AND NOT ${customerProvides('x.job_id', 'x.id')} AND NOT ${extraPending('x')}) OR EXISTS (SELECT 1 FROM job_spare_quote z WHERE z.job_id = j.id AND z.status <> 'QUOTED' AND NOT ${customerProvides('z.job_id', '-z.id')})))
           OR ($1 = 'waiting' AND (EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) OR EXISTS (SELECT 1 FROM job_spare_part w WHERE w.job_id = j.id AND w.drying_src = true)) AND sp.link_sent_at IS NOT NULL AND sp.logistics_updated_at IS NULL)
           OR ($1 = 'done' AND EXISTS (SELECT 1 FROM job_customer_approval a WHERE a.job_id = j.id AND (a.decision IS NOT NULL OR a.completed_at IS NOT NULL)) AND NOT EXISTS (SELECT 1 FROM job_spare_part x WHERE x.job_id = j.id AND x.qty - (x.issued_qty - x.returned_qty) > 0 AND NOT ${customerProvides('x.job_id', 'x.id')} AND NOT ${extraPending('x')}) AND NOT EXISTS (SELECT 1 FROM job_spare_quote z WHERE z.job_id = j.id AND z.status <> 'QUOTED' AND NOT ${customerProvides('z.job_id', '-z.id')}) AND EXISTS (SELECT 1 FROM job_spare_part y WHERE y.job_id = j.id AND NOT ${customerProvides('y.job_id', 'y.id')}))
+       )
        ORDER BY sp.updated_at DESC LIMIT 200`, [status]);
     return res.json(r.rows);
   } catch (e) { console.error("spare orders:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }

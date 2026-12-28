@@ -311,14 +311,14 @@ router.get("/bay-station/:bayId", authenticateToken, async (req, res) => {
         `SELECT r.id, r.description, r.repair_type AS "repairType", COALESCE(r.qty, 1)::int AS qty,
                 EXISTS (SELECT 1 FROM job_bay_repair_done d WHERE d.job_id = r.job_id AND d.item_id = r.id) AS done,
                 (SELECT d.done_at FROM job_bay_repair_done d WHERE d.job_id = r.job_id AND d.item_id = r.id) AS "doneAt"
-           FROM job_repair_item r WHERE r.job_id = $1 AND r.status = 'ACTIVE' ORDER BY r.id`, [current.jobId])
+           FROM job_repair_item r WHERE r.job_id = $1 AND r.status = 'ACTIVE' AND NOT COALESCE((to_jsonb(r)->>'invoice_removed')::boolean, false) ORDER BY r.id`, [current.jobId])
         .then((r) => r.rows).catch((e) => { console.error("bay station repairs:", e.message); return []; }));
       // issue status comes from the stock module (add_job_parts_stock.sql): reserved / issued / returned quantities of each line
       // the parts the CUSTOMER brings are shown too (badge "Customer's part", nothing to issue); the ones marked "Not used" in Customer Approval stay hidden
       const okHide = await hideProvided();
       const cpx = (col) => `EXISTS (SELECT 1 FROM job_customer_approval cp_ WHERE cp_.job_id = job_spare_part.job_id AND cp_.parts_by = 'CLIENT' AND COALESCE(cp_.${col}, '[]'::jsonb) @> to_jsonb(job_spare_part.id))`;
       const hide = okHide ? `AND NOT ${cpx("unused_parts")}` : "";
-      const SP = (cols) => pool.query(`SELECT id, name, brand, quality, qty, stock_status AS stock, note${cols}, ${okHide ? cpx("client_parts") : "false"} AS "byCustomer", (SELECT u.used FROM job_bay_part_use u WHERE u.job_id = job_spare_part.job_id AND u.part_id = job_spare_part.id) AS used FROM job_spare_part WHERE job_id = $1 ${hide} ORDER BY id`, [current.jobId]).then((r) => r.rows);
+      const SP = (cols) => pool.query(`SELECT id, name, brand, quality, qty, stock_status AS stock, note${cols}, ${okHide ? cpx("client_parts") : "false"} AS "byCustomer", (SELECT u.used FROM job_bay_part_use u WHERE u.job_id = job_spare_part.job_id AND u.part_id = job_spare_part.id) AS used FROM job_spare_part WHERE job_id = $1 AND qty > 0 ${hide} ORDER BY id`, [current.jobId]).then((r) => r.rows);
       current.spares = await SP(`, COALESCE(reserved_qty, 0)::float AS reserved, COALESCE(issued_qty, 0)::float AS issued, COALESCE(returned_qty, 0)::float AS returned`)
         .catch(() => SP(`, 0::float AS reserved, 0::float AS issued, 0::float AS returned`))   // the stock columns do not exist yet
         .catch((e) => { console.error("bay station spares:", e.message); return []; });
