@@ -131,6 +131,19 @@ const DDL = [
   cancelled_at   timestamptz NOT NULL DEFAULT now()
 )`,
   `ALTER TABLE public.job_cancellation ADD COLUMN IF NOT EXISTS fee_invoice_id integer`,
+  `CREATE TABLE IF NOT EXISTS public.job_remove_log (
+  id             serial PRIMARY KEY,
+  job_id         integer NOT NULL,
+  job_no         varchar(30),
+  reg_no         varchar(30),
+  customer_name  text,
+  job_status     varchar(20),
+  stage_no       integer,
+  invoice_no     varchar(60),
+  reason         text NOT NULL,
+  removed_by     integer,
+  removed_at     timestamptz NOT NULL DEFAULT now()
+)`,   // one row for every job removed with "Remove job" (the job itself is deleted from the database)
   // "job completed -> invoice ready" notification is sent once per job
   `CREATE TABLE IF NOT EXISTS public.job_invoice_notice (job_id integer PRIMARY KEY, notified_at timestamptz NOT NULL DEFAULT now())`,
   // "payment complete -> hand the vehicle over" notification to the job's consultant is sent once per invoice
@@ -322,9 +335,9 @@ const parseRef = (v) => { const m = /^s(\d+)$/.exec(String(v || "")); if (m) ret
 const saleErr = (status, message) => Object.assign(new Error(message), { status, expose: true });
 // ---- permissions: the permission rows of admin_uimenudata (perm_key) that a role has ticked (admin_role.privileges holds their ids).
 // A permission whose row does not exist yet (permissions_invoice.sql not run) allows everybody, so nothing stops working before the setup.
-const PERMS = { return: "invoice.return", discount: "invoice.discount", edit: "invoice.edit", voidPayment: "invoice.void_payment", reopen: "dayclose.reopen", discountOver: "invoice.discount_over_limit", removeEstimate: "invoice.remove_estimate_item", cancelJob: "job.cancel", changeConsultant: "job.change_consultant" };
+const PERMS = { return: "invoice.return", discount: "invoice.discount", edit: "invoice.edit", voidPayment: "invoice.void_payment", reopen: "dayclose.reopen", discountOver: "invoice.discount_over_limit", removeEstimate: "invoice.remove_estimate_item", cancelJob: "job.cancel", changeConsultant: "job.change_consultant", removeJob: "job.remove" };
 async function permsOf(req) {
-  const out = {}; for (const k of Object.keys(PERMS)) out[k] = k !== "discountOver" && k !== "removeEstimate";   // discountOver and removeEstimate are OFF until they are given (the max discount % keeps working)
+  const out = {}; for (const k of Object.keys(PERMS)) out[k] = k !== "discountOver" && k !== "removeEstimate" && k !== "removeJob";   // discountOver and removeEstimate are OFF until they are given (the max discount % keeps working)
   try {
     const r = await pool.query(
       `SELECT m.perm_key AS k, EXISTS (SELECT 1 FROM admin_user u JOIN admin_role r ON r.id = u.role_id WHERE u.id = $1 AND COALESCE(r.status, 'active') = 'active' AND m.id::text = ANY (r.privileges::text[])) AS ok
@@ -2338,6 +2351,62 @@ router.post("/jobs/:id/cancel", authenticateToken, async (req, res) => {
     if (e.code === "23505") return res.status(409).json({ message: "This job is already cancelled" });
     console.error("cancel job:", e.code, e.message);
     return res.status(500).json({ message: "Server error" });
+  } finally { client.release(); }
+});
+
+// POST /jobs/:id/remove  { reason, confirmJobNo }
+// DELETES the job and everything that belongs to it (invoice, inspections, evidence, bay work, ...). Only for users with the "job.remove" permission
+// (OFF for everybody until the permission row exists and a role has it). Refused while a payment is recorded or spare parts are still issued.
+router.post("/jobs/:id/remove", authenticateToken, async (req, res) => {
+  const jobId = toInt(req.params.id);
+  if (!Number.isInteger(jobId)) return res.status(400).json({ message: "Invalid job" });
+  { const d = await denied(req, "removeJob", "remove a job"); if (d) return res.status(d.status).json({ message: d.error }); }
+  const reason = clean(req.body?.reason)?.slice(0, 500);
+  if (!reason || reason.length < 3) return res.status(400).json({ message: "Type the reason for removing the job" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const job = (await client.query(
+      `SELECT j.id, j.job_no AS "jobNo", j.reg_no AS "regNo", j.status, j.current_stage_no AS "stageNo", c.customer_name AS customer
+         FROM job j LEFT JOIN customer c ON c.id = j.customer_id WHERE j.id = $1 FOR UPDATE OF j`, [jobId])).rows[0];
+    if (!job) { await client.query("ROLLBACK"); return res.status(404).json({ message: "Job not found" }); }
+    if (String(req.body?.confirmJobNo || "").trim().toUpperCase() !== String(job.jobNo || "").toUpperCase()) { await client.query("ROLLBACK"); return res.status(400).json({ message: `Type the job number (${job.jobNo}) to confirm` }); }
+    // jobs made from this job (a department transfer): they share its invoice, so they must be removed first
+    const kids = (await client.query("SELECT job_no AS \"jobNo\" FROM job WHERE source_job_id = $1 ORDER BY id", [jobId])).rows;
+    if (kids.length) { await client.query("ROLLBACK"); return res.status(409).json({ message: `Other jobs were created from this job (${kids.map((k) => k.jobNo).join(", ")}). Remove those first.` }); }
+    // spare parts that are issued to the technician must go back to the stock first
+    const out = (await client.query("SELECT name, brand, (issued_qty - returned_qty)::float AS net FROM job_spare_part WHERE job_id = $1 AND issued_qty - returned_qty > 0 ORDER BY id", [jobId])).rows;
+    if (out.length) {
+      await client.query("ROLLBACK");
+      const list = out.slice(0, 5).map((x) => `${x.name}${x.brand ? ` (${x.brand})` : ""} x ${x.net}`).join(", ") + (out.length > 5 ? ` and ${out.length - 5} more` : "");
+      return res.status(409).json({ code: "PARTS_ISSUED", message: `Return the issued spare parts to the stock before removing the job: ${list}` });
+    }
+    const root = await rootJobId(client, jobId);
+    const inv = (await client.query("SELECT id, invoice_no AS no, paid_amount::float AS paid FROM invoice WHERE job_id = $1 FOR UPDATE", [root])).rows[0];
+    if (inv && inv.paid > 0) { await client.query("ROLLBACK"); return res.status(409).json({ message: "A payment is recorded on the invoice of this job. Void the payment first." }); }
+    const fee = (await client.query("SELECT cn.fee_invoice_id AS id, fi.paid_amount::float AS paid FROM job_cancellation cn LEFT JOIN invoice fi ON fi.id = cn.fee_invoice_id WHERE cn.job_id = $1", [jobId])).rows[0];
+    if (fee && fee.id && fee.paid > 0) { await client.query("ROLLBACK"); return res.status(409).json({ message: "The cancellation fee invoice of this job has a payment. Void the payment first." }); }
+
+    // reserved stock goes back to the available stock
+    const held = (await client.query("SELECT id, part_id, reserve_location_id AS loc, reserved_qty::float AS qty FROM job_spare_part WHERE job_id = $1 AND reserved_qty > 0 FOR UPDATE", [jobId])).rows;
+    for (const h of held) if (h.loc) await client.query("UPDATE stock_balance SET qty_reserved = GREATEST(0, qty_reserved - $3) WHERE part_id = $1 AND location_id = $2", [h.part_id, h.loc, h.qty]);
+    // inventory items that were added to the invoice by hand go back to the stock
+    if (inv) {
+      const back = (await client.query("SELECT l.part_id, l.qty::float AS qty, l.stock_loc AS loc FROM invoice_line l WHERE l.invoice_id = $1 AND l.source = 'MANUAL' AND l.part_id IS NOT NULL", [inv.id])).rows;
+      for (const b of back) await stockBack(client, { partId: b.part_id, qty: b.qty, locationId: b.loc, invoiceNo: inv.no, userId: currentUserId(req), note: `Job ${job.jobNo} removed, invoice item back to stock`, jobId: null });
+    }
+    await client.query("INSERT INTO job_remove_log (job_id, job_no, reg_no, customer_name, job_status, stage_no, invoice_no, reason, removed_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+      [jobId, job.jobNo, job.regNo, job.customer, job.status, job.stageNo, inv ? inv.no : null, reason, currentUserId(req)]);
+    if (fee && fee.id) await client.query("DELETE FROM invoice WHERE id = $1", [fee.id]);
+    await client.query("DELETE FROM job_cancellation WHERE job_id = $1", [jobId]);
+    await client.query("DELETE FROM job_dept_transfer WHERE new_job_id = $1 OR job_id = $1", [jobId]);
+    await client.query("DELETE FROM job WHERE id = $1", [jobId]);   // everything else (invoice, inspections, evidence, bay work ...) is deleted with it (ON DELETE CASCADE)
+    await client.query("COMMIT");
+    return res.json({ ok: true, jobNo: job.jobNo });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* ignore */ }
+    console.error("remove job:", e.code, e.message);
+    return res.status(500).json({ message: e.code === "23503" ? "This job is still used by other records and cannot be removed." : "Server error" });
   } finally { client.release(); }
 });
 
