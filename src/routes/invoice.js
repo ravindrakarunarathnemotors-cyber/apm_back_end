@@ -115,6 +115,7 @@ const DDL = [
   `ALTER TABLE public.invoice_line ADD COLUMN IF NOT EXISTS spare_key varchar(60)`,   // which job spare part line this item is (P<id> = job_spare_part, E<scope>:<item> = Extra Job Scope): shows whether Inventory issued it   // the item was typed in by hand (repair item / spare part not from the lists)
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS disc_mode varchar(7) NOT NULL DEFAULT 'AMOUNT', ADD COLUMN IF NOT EXISTS disc_value numeric(14,2) NOT NULL DEFAULT 0`,
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_buyer_tin varchar(40), ADD COLUMN IF NOT EXISTS tax_buyer_name text, ADD COLUMN IF NOT EXISTS tax_buyer_address text, ADD COLUMN IF NOT EXISTS tax_buyer_tel varchar(40), ADD COLUMN IF NOT EXISTS tax_odo varchar(30), ADD COLUMN IF NOT EXISTS tax_place text`,
+  `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_inclusive boolean NOT NULL DEFAULT false`,   // VAT is INCLUDED in the prices: the total is not increased, the VAT is taken out of it (Settings > Tax & invoice: Prices include VAT)
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS tax_no_kept varchar(20), ADD COLUMN IF NOT EXISTS plain_no_kept varchar(20)`,   // the numbers of both series an invoice has already used: switching VAT on / off again gives the same number back (no new number every time)   // the purchaser / supply details printed on the TAX invoice
   `CREATE TABLE IF NOT EXISTS public.customer_tax_profile (customer_id integer PRIMARY KEY, tin varchar(40), address text, updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP)`,   // the TIN and address of a customer, used again on the next tax invoice
   `ALTER TABLE public.invoice ADD COLUMN IF NOT EXISTS cancelled_job_id integer`,      // the inspection-fee invoice of a cancelled job
@@ -276,7 +277,7 @@ const METHODS = ["CASH", "CARD", "BANK_TRANSFER", "CHEQUE", "ONLINE", "MOBILE_WA
  
 // Settings > Tax & invoice (app_setting group "invoice"); the old invoice_setting row is the fallback for VAT %, VAT default and the VAT reg. no
 const INV_DEFAULTS = {
-  vatDefaultOn: true, vatPercent: 18, vatRegNo: "", prefix: "INV-", digits: 5, methods: METHODS, maxDiscountPercent: 100,
+  vatDefaultOn: true, vatInclusive: false, vatPercent: 18, vatRegNo: "", prefix: "INV-", digits: 5, methods: METHODS, maxDiscountPercent: 100,
   taxPattern: "{YY}{MON}_ASPT_", taxDigits: 4,   // the TAX invoice number: the pattern ({YY} {YYYY} {MON} {MM} = year / month of the invoice) + a running number of taxDigits digits
   supplierTin: "9990000", supplierName: "A S P Trust Investment (Pvt) Ltd", supplierAddress: "No 188/1/A ,Edithland , Wilimbula , Henegama.", supplierReg: "PV 123959", supplierTel: "+94778710500",   // the supplier on the TAX invoice (Settings > Tax & invoice)
   showBank: false, bankName: "", bankAccountName: "", bankAccountNo: "", bankBranch: "", footerNote: "", terms: [],
@@ -430,7 +431,7 @@ async function applyLinked(db, invoiceId, items) {
 }
 
 async function recalc(db, invoiceId) {
-  const inv = (await db.query("SELECT status, discount_amount::float AS d, disc_mode AS dm, disc_value::float AS dv, tax_enabled AS t, tax_percent::float AS p, returned_amount::float AS ra, refunded_amount::float AS fa FROM invoice WHERE id = $1 FOR UPDATE", [invoiceId])).rows[0];
+  const inv = (await db.query("SELECT status, discount_amount::float AS d, disc_mode AS dm, disc_value::float AS dv, tax_enabled AS t, tax_inclusive AS ti, tax_percent::float AS p, returned_amount::float AS ra, refunded_amount::float AS fa FROM invoice WHERE id = $1 FOR UPDATE", [invoiceId])).rows[0];
   // the discount of every item: a percentage of the item amount, or an amount (never more than the item amount)
   await db.query(
     `UPDATE invoice_line SET disc_amount = LEAST(amount, GREATEST(0, CASE WHEN disc_mode = 'PERCENT' THEN ROUND(amount * disc_value / 100, 2) ELSE disc_value END)) WHERE invoice_id = $1`, [invoiceId]);
@@ -439,8 +440,10 @@ async function recalc(db, invoiceId) {
   // the discount of the whole invoice: a percentage of the net amount, or an amount
   const discount = Math.min(inv.dm === "PERCENT" ? r2(net * inv.dv / 100) : r2(inv.d), net);
   const taxable = r2(net - discount);
-  const tax = inv.t ? r2(taxable * inv.p / 100) : 0;
-  const gross = r2(taxable + tax);
+  // VAT included in the prices: the VAT is taken OUT of the amount (taxable x p / (100 + p)) and the total stays the same; otherwise it is added on top
+  const incl = Boolean(inv.t && inv.ti);
+  const tax = inv.t ? (incl ? r2(taxable - taxable / (1 + inv.p / 100)) : r2(taxable * inv.p / 100)) : 0;
+  const gross = incl ? taxable : r2(taxable + tax);
   const total = r2(Math.max(0, gross - inv.ra));                   // what the customer owes after the items he returned
   const paid = r2(Math.max(0, (await db.query("SELECT COALESCE(SUM(amount), 0)::float AS s FROM invoice_payment WHERE invoice_id = $1 AND voided_at IS NULL AND method <> 'CREDIT'", [invoiceId])).rows[0].s - inv.fa));   // money received - money given back / moved to the exchange invoice   // "Credit (on account)" is not money received: it stays unpaid until it is paid later
   const status = inv.status === "CANCELLED" ? "CANCELLED" : (total > 0 && paid >= total) || (inv.ra > 0 && total <= 0.005) ? "PAID" : paid > 0 ? "PARTIAL" : "UNPAID";   // everything returned = settled
@@ -557,9 +560,9 @@ async function createInvoice(db, jobId, userId = null, isRoot = false, pre = nul
   const { lines, completed } = pre || await approvalLines(db, jobId);
   if (!completed) return null;
   const cfg = await invoiceSettings(pool);   // read on its own connection: a failed read must not abort the caller's transaction
-  const st = { p: cfg.vatPercent, defaultOn: cfg.vatDefaultOn };
+  const st = { p: cfg.vatPercent, defaultOn: cfg.vatDefaultOn, incl: Boolean(cfg.vatInclusive) };
   const no = await nextInvoiceNo(db, cfg, Boolean(st.defaultOn));
-  const ins = await db.query("INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id", [no, jobId, st.defaultOn, st.p, userId]);
+  const ins = await db.query("INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, tax_inclusive, created_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id", [no, jobId, st.defaultOn, st.p, st.incl, userId]);
   await replaceLines(db, ins.rows[0].id, "APPROVAL", lines);
   await recalc(db, ins.rows[0].id);
   return ins.rows[0].id;
@@ -607,7 +610,7 @@ async function returnsOf(db, invoiceId) {
 }
 async function view(db, rootId, saleId = null) {
   const inv = (await db.query(
-    `SELECT id, invoice_no AS "invoiceNo", status, subtotal::float AS subtotal, discount_amount::float AS "discountAmount", tax_enabled AS "taxEnabled", tax_percent::float AS "taxPercent",
+    `SELECT id, invoice_no AS "invoiceNo", status, subtotal::float AS subtotal, discount_amount::float AS "discountAmount", tax_enabled AS "taxEnabled", tax_inclusive AS "taxInclusive", tax_percent::float AS "taxPercent",
             tax_amount::float AS "taxAmount", total::float AS total, paid_amount::float AS "paidAmount", COALESCE(notes, '') AS notes, created_at AS "createdAt",
             disc_mode AS "discountMode", disc_value::float AS "discountValue", (job_id IS NULL) AS "isSale",
             CASE WHEN gross_total = 0 THEN total + returned_amount ELSE gross_total END::float AS "grossTotal", returned_amount::float AS "returnedAmount", refunded_amount::float AS "refundedAmount"
@@ -730,6 +733,27 @@ async function smsInvoiceOf(ref) {
        FROM invoice i LEFT JOIN job j ON j.id = i.job_id LEFT JOIN customer c ON c.id = COALESCE(i.sale_customer_id, j.customer_id)
       WHERE ${bySale ? "i.id = $1" : "i.job_id = $1"}`, [bySale ? r.slice(1) : r])).rows[0] || null;
 }
+// Settings > Tax & invoice > "Prices include VAT": GET /vat-mode, PUT /vat-mode { vatInclusive } (administrator only). New invoices take the value when they are created; existing invoices keep theirs.
+router.get("/vat-mode", authenticateToken, async (req, res) => {
+  try { const c = await invoiceSettings(pool); return res.json({ vatInclusive: Boolean(c.vatInclusive), vatDefaultOn: Boolean(c.vatDefaultOn), vatPercent: c.vatPercent }); }
+  catch (e) { console.error("vat-mode:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
+router.put("/vat-mode", authenticateToken, async (req, res) => {
+  try {
+    const uid = currentUserId(req);
+    const u = uid ? (await pool.query("SELECT role_id, status FROM admin_user WHERE id = $1", [uid])).rows[0] : null;
+    if (!u || String(u.status).toLowerCase() !== "active") return res.status(401).json({ message: "Your session is not valid. Please log in again." });
+    if (Number(u.role_id) !== 1) return res.status(403).json({ message: "Only an administrator can change the settings" });
+    const want = req.body?.vatInclusive === true;
+    const before = Boolean((await invoiceSettings(pool)).vatInclusive);
+    if (before !== want) {
+      await pool.query(`INSERT INTO app_setting (group_key, key, value, updated_by) VALUES ('invoice', 'vatInclusive', $1::jsonb, $2)
+                        ON CONFLICT (group_key, key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = CURRENT_TIMESTAMP`, [JSON.stringify(want), uid]);
+      await pool.query("INSERT INTO app_setting_log (group_key, key, old_value, new_value, changed_by) VALUES ('invoice', 'vatInclusive', $1::jsonb, $2::jsonb, $3)", [JSON.stringify(before), JSON.stringify(want), uid]);
+    }
+    return res.json({ vatInclusive: want });
+  } catch (e) { console.error("vat-mode save:", e.code, e.message); return res.status(500).json({ message: "Server error" }); }
+});
 router.get("/sms-info", authenticateToken, async (req, res) => {
   try {
     const x = await smsInvoiceOf(req.query.ref);
@@ -985,8 +1009,8 @@ router.put("/jobs/:id", authenticateToken, (req, res) => withInvoice(req, res, a
   if (inv.returned > 0) return { error: "This invoice has returned items and can no longer be edited" };
   const b = req.body || {};
   if (b.discountValue !== undefined || b.discountAmount !== undefined) { const d = await denied(req, "discount", "give or change a discount"); if (d) return d; }
-  if (b.taxEnabled !== undefined || b.taxPercent !== undefined) { const d = await denied(req, "edit", "change the VAT of an invoice"); if (d) return d; }
-  const before = (await db.query("SELECT disc_mode AS dm, disc_value::float AS dv, tax_enabled AS te, tax_percent::float AS tp, COALESCE(notes, '') AS notes FROM invoice WHERE id = $1", [inv.id])).rows[0];
+  if (b.taxEnabled !== undefined || b.taxPercent !== undefined || b.taxInclusive !== undefined) { const d = await denied(req, "edit", "change the VAT of an invoice"); if (d) return d; }
+  const before = (await db.query("SELECT disc_mode AS dm, disc_value::float AS dv, tax_enabled AS te, tax_inclusive AS ti, tax_percent::float AS tp, COALESCE(notes, '') AS notes FROM invoice WHERE id = $1", [inv.id])).rows[0];
   const sets = [], vals = [inv.id], log = [];
   const put = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
   // the discount of the whole invoice: { discountMode: "PERCENT" | "AMOUNT", discountValue }  (discountAmount = an amount, kept for the old screens)
@@ -1004,6 +1028,7 @@ router.put("/jobs/:id", authenticateToken, (req, res) => withInvoice(req, res, a
     if (fmtDisc(before.dm, before.dv) !== fmtDisc(mode, v)) log.push(["DISCOUNT", `Invoice discount: ${fmtDisc(before.dm, before.dv)} -> ${fmtDisc(mode, v)}${overLimit ? ` (more than the ${maxPct}% limit, allowed by permission)` : ""}`, { from: { mode: before.dm, value: before.dv }, to: { mode, value: v } }]);
   }
   if (b.taxEnabled !== undefined) { put("tax_enabled", b.taxEnabled === true); if ((b.taxEnabled === true) !== before.te) log.push(["VAT", `VAT: ${before.te ? `on ${before.tp}%` : "off"} -> ${b.taxEnabled === true ? "on" : "off"}`, null]); }
+  if (b.taxInclusive !== undefined) { put("tax_inclusive", b.taxInclusive === true); if ((b.taxInclusive === true) !== before.ti) log.push(["VAT", `VAT ${b.taxInclusive === true ? "included in the prices" : "added on top of the prices"}`, null]); }
   if (b.taxPercent !== undefined) { const p = money(b.taxPercent, 100); if (Number.isNaN(p)) return { error: "Invalid tax percentage" }; put("tax_percent", p); if (p !== before.tp) log.push(["VAT", `VAT percentage: ${before.tp}% -> ${p}%`, null]); }
   if (b.notes !== undefined) { const n = clean(b.notes)?.slice(0, 1000) || null; put("notes", n); if ((n || "") !== before.notes) log.push(["NOTE", "Note on the invoice changed", { from: before.notes, to: n || "" }]); }
   if (sets.length) await db.query(`UPDATE invoice SET ${sets.join(", ")} WHERE id = $1`, vals);
@@ -1751,9 +1776,9 @@ async function createSaleInvoice(client, req, b, input) {
   const cfg = await invoiceSettings(pool);
   const no = await nextInvoiceNo(client, cfg, Boolean(cfg.vatDefaultOn));
   const ins = await client.query(
-    `INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, notes, created_by, sale_customer_id, sale_customer_name, sale_phone, sale_reg_no)
-     VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-    [no, cfg.vatDefaultOn, cfg.vatPercent, clean(b.notes)?.slice(0, 1000) || null, currentUserId(req), cid, name, phone || null, clean(b.regNo)?.slice(0, 20)?.toUpperCase() || null]);
+    `INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, tax_inclusive, notes, created_by, sale_customer_id, sale_customer_name, sale_phone, sale_reg_no)
+     VALUES ($1, NULL, $2, $3, $10, $4, $5, $6, $7, $8, $9) RETURNING id`,
+    [no, cfg.vatDefaultOn, cfg.vatPercent, clean(b.notes)?.slice(0, 1000) || null, currentUserId(req), cid, name, phone || null, clean(b.regNo)?.slice(0, 20)?.toUpperCase() || null, Boolean(cfg.vatInclusive)]);
   const id = ins.rows[0].id;
   let n = 0;
   for (const l of input) {
@@ -2039,8 +2064,13 @@ async function invoiceDocHtml(db, invoiceId) {
     `SELECT i.job_id AS "jobId", COALESCE(c.customer_name, i.sale_customer_name) AS customer, COALESCE(j.reg_no, i.sale_reg_no) AS reg, j.job_no AS "jobNo", c.contact_number AS phone, COALESCE(j.mileage_km, (SELECT v.mileage_km FROM customer_vehicle v WHERE v.id = j.vehicle_id)) AS mileage FROM invoice i
        LEFT JOIN job j ON j.id = i.job_id LEFT JOIN customer c ON c.id = j.customer_id WHERE i.id = $1`, [invoiceId])).rows[0];
   if (!row) return null;
-  const v = await view(db, row.jobId, row.jobId ? null : invoiceId);
+  let v = await view(db, row.jobId, row.jobId ? null : invoiceId);
   if (!v) return null;
+  if (v.invoice.taxEnabled && v.invoice.taxInclusive) {   // VAT included in the prices: the tax invoice shows every value without the VAT (price / (1 + VAT %)), the total is the same
+    const f = 1 + (Number(v.invoice.taxPercent) || 0) / 100, x = (n) => r2((Number(n) || 0) / f);
+    v = { ...v, lines: v.lines.map((l) => ({ ...l, netEx: x(l.net) })),   // unit price, discount and discounted unit price stay as priced (VAT included); only "Amount Excluding VAT" is without the VAT
+      invoice: { ...v.invoice, subtotal: x(v.invoice.subtotal), lineDiscount: x(v.invoice.lineDiscount), discountAmount: x(v.invoice.discountAmount) } };
+  }
   return require("./invoice_doc")(v, row, esc, lkr);   // the invoice on the company letterhead (invoice_doc.js + invoice_letterhead.jpg, same folder)
   // eslint-disable-next-line no-unreachable
   const I = v.invoice, co = I.company || {}, doc = I.doc || {};
@@ -2294,9 +2324,9 @@ router.post("/jobs/:id/cancel", authenticateToken, async (req, res) => {
       const who = (await client.query("SELECT c.id AS cid, c.customer_name AS name, c.contact_number AS phone, j.reg_no AS reg, j.job_no AS no FROM job j JOIN customer c ON c.id = j.customer_id WHERE j.id = $1", [jobId])).rows[0];
       const no = await nextInvoiceNo(client, cfg, Boolean(cfg.vatDefaultOn));
       const fi = (await client.query(
-        `INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, notes, created_by, sale_customer_id, sale_customer_name, sale_phone, sale_reg_no, cancelled_job_id)
-         VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-        [no, cfg.vatDefaultOn, cfg.vatPercent, `Inspection fee - job ${who.no} was cancelled`, currentUserId(req), who.cid, who.name, who.phone || null, who.reg || null, jobId])).rows[0];
+        `INSERT INTO invoice (invoice_no, job_id, tax_enabled, tax_percent, notes, created_by, sale_customer_id, sale_customer_name, sale_phone, sale_reg_no, cancelled_job_id, tax_inclusive)
+         VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+        [no, cfg.vatDefaultOn, cfg.vatPercent, `Inspection fee - job ${who.no} was cancelled`, currentUserId(req), who.cid, who.name, who.phone || null, who.reg || null, jobId, Boolean(cfg.vatInclusive)])).rows[0];
       await client.query("INSERT INTO invoice_line (invoice_id, source, kind, description, qty, unit_price, amount, sort_order) VALUES ($1, 'MANUAL', 'OTHER', 'Inspection fee', 1, $2, $2, 1)", [fi.id, fee]);
       await recalc(client, fi.id);
       await client.query("UPDATE job_cancellation SET fee_invoice_id = $2 WHERE job_id = $1", [jobId, fi.id]);

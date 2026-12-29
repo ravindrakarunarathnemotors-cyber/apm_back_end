@@ -31,7 +31,7 @@ const taxInvoiceHtml = (d, esc) => {
   const S = { ...TX_SUPPLIER, ...Object.fromEntries(Object.entries(d.supplier || {}).filter(([, v]) => String(v || "").trim())) };   // the details from Settings > Tax & invoice (blank = the default above)
   const kv = (k, v) => `<div class="kv"><span class="k">${k}</span><span class="v">: ${esc(v ?? "")}</span></div>`;
   const rows = d.lines.map((l, n) => { const q = Number(l.qty) || 0; const un = q ? (Number(l.net) || 0) / q : 0;
-    return `<tr><td class="n">${n + 1}</td><td class="l">${esc(l.description)}</td><td>${esc(l.qty)}</td><td class="r">${txNum(l.unitPrice)}</td><td>${Number(l.discAmount) > 0 ? `${txNum(l.discAmount)}<div class="dty">${l.discMode === "PERCENT" ? `${esc(l.discValue)}%` : "LKR"}</div>` : "0.00"}</td><td class="r">${txNum(un)}</td><td class="r">${txNum(l.net)}</td></tr>`; });
+    return `<tr><td class="n">${n + 1}</td><td class="l">${esc(l.description)}</td><td>${esc(l.qty)}</td><td class="r">${txNum(l.unitPrice)}</td><td>${Number(l.discAmount) > 0 ? `${txNum(l.discAmount)}<div class="dty">${l.discMode === "PERCENT" ? `${esc(l.discValue)}%` : "LKR"}</div>` : "0.00"}</td><td class="r">${txNum(un)}</td><td class="r">${txNum(l.netEx ?? l.net)}</td></tr>`; });
   while (rows.length < 8) rows.push(`<tr><td class="n">&nbsp;</td><td></td><td></td><td></td><td>0.00</td><td class="r">-</td><td class="r">-</td></tr>`);
   const tr = (label, val, cls = "") => `<tr><td class="lab" colspan="6">${label}</td><td class="val ${cls}">${val}</td></tr>`;
   return `<div class="tx">
