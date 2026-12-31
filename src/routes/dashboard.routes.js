@@ -35,13 +35,13 @@ router.get("/summary", authenticateToken, async (req, res) => {
   const Dn = (p) => `($${p}::int IS NULL OR j.department_id = $${p})`;         // ... or parameter $p
   try {
     const [daily, open, appt, apptList, byDept, pipe, hist, repeat, repeatN, periods, recent, emp, depts, stageNames] = await Promise.all([
-      // ---- one row per day: opened / completed jobs, invoiced, collected, appointments, new customers
+      // ---- one row per day: opened / completed jobs, invoiced, collected (real money only: CREDIT payments are not cash received), appointments, new customers
       pool.query(
         `WITH days AS (SELECT d::date AS day FROM generate_series($1::date, $2::date, interval '1 day') d),
            o AS (SELECT ${lt("j.created_at")} AS day, COUNT(*)::int AS v FROM job j WHERE ${D} AND ${lt("j.created_at")} BETWEEN $1 AND $2 GROUP BY 1),
            c AS (SELECT ${lt("x.m")} AS day, COUNT(*)::int AS v FROM (SELECT ${MAX_JOB("j")} AS m FROM job j WHERE j.status = 'COMPLETED' AND ${D}) x WHERE x.m IS NOT NULL AND ${lt("x.m")} BETWEEN $1 AND $2 GROUP BY 1),
            iv AS (SELECT ${ltz("i.created_at")} AS day, SUM(i.total) AS v FROM invoice i LEFT JOIN job j ON j.id = i.job_id WHERE i.status <> 'CANCELLED' AND ${D} AND ${ltz("i.created_at")} BETWEEN $1 AND $2 GROUP BY 1),
-           pay AS (SELECT p.paid_at AS day, SUM(p.amount) AS v FROM invoice_payment p JOIN invoice i ON i.id = p.invoice_id LEFT JOIN job j ON j.id = i.job_id WHERE p.voided_at IS NULL AND ${D} AND p.paid_at BETWEEN $1 AND $2 GROUP BY 1),
+           pay AS (SELECT p.paid_at AS day, SUM(p.amount) AS v FROM invoice_payment p JOIN invoice i ON i.id = p.invoice_id LEFT JOIN job j ON j.id = i.job_id WHERE p.voided_at IS NULL AND UPPER(COALESCE(p.method, '')) <> 'CREDIT' AND ${D} AND p.paid_at BETWEEN $1 AND $2 GROUP BY 1),
            ap AS (SELECT a.appointment_date AS day, COUNT(*)::int AS v FROM job_appointment a WHERE a.status <> 'CANCELLED' AND a.no_show_at IS NULL AND ($3::int IS NULL OR a.department_id = $3) AND a.appointment_date BETWEEN $1 AND $2 GROUP BY 1),
            nc AS (SELECT ${lt("c.created_at")} AS day, COUNT(*)::int AS v FROM customer c WHERE ${lt("c.created_at")} BETWEEN $1 AND $2 GROUP BY 1)
          SELECT days.day::text AS day, COALESCE(o.v, 0) AS opened, COALESCE(c.v, 0) AS completed, COALESCE(iv.v, 0)::float AS invoiced, COALESCE(pay.v, 0)::float AS collected,
