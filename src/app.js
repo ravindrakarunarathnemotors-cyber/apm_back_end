@@ -50,6 +50,7 @@ const inspection_sheet= require("./routes/inspection_sheet");
 const job_reports= require("./routes/job_reports");
 const dashboard= require("./routes/dashboard.routes");
 const extraevidence= require("./routes/evidence_media.routes");
+const estimate= require("./routes/estimate.routes");
 require('dotenv').config();
 
 const app = express();
@@ -165,7 +166,7 @@ app.use("/inspection_sheet", inspection_sheet);
 app.use("/job_reports", job_reports); 
 app.use("/dashboard", dashboard); 
 app.use("/extraevidence", extraevidence); 
-
+app.use("/estimate", estimate); 
 
 require("./services/daily_summary").start();
 
